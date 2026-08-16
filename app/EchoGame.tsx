@@ -1,0 +1,859 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  COLS,
+  EXIT,
+  MAZE,
+  ROWS,
+  SPAWN,
+  detectLoop,
+  getNavigationContext,
+  isWall,
+  localHint,
+  shortestPath,
+  shouldRequestAgentHint,
+  worldToCell,
+  type AgentHint,
+  type AgentTrigger,
+  type Direction,
+  type NavigationContext,
+  type Point,
+  type Telemetry,
+} from "./game";
+
+type GamePhase = "intro" | "playing" | "won";
+
+interface Pulse extends Point {
+  startedAt: number;
+}
+
+interface Ripple extends Point {
+  startedAt: number;
+}
+
+interface TrailPoint extends Point {
+  time: number;
+}
+
+const ECHO_COOLDOWN = 2_000;
+const ECHO_DURATION = 1_000;
+const ECHO_RADIUS = 6.3;
+const PLAYER_RADIUS = 0.22;
+const MOVE_SPEED = 2.85;
+const REVEAL_DURATION = 1_500;
+
+function createTelemetry(now: number): Telemetry {
+  const initialPath = shortestPath(SPAWN).length - 1;
+  return {
+    playerPosition: { x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 },
+    movementDirection: "idle",
+    movementHistory: [],
+    wallCollisions: 0,
+    collisionHistory: [],
+    echoUses: 0,
+    lastEchoAt: null,
+    totalDistance: 0,
+    distanceToExit: initialPath,
+    distanceHistory: [{ time: now, distance: initialPath }],
+    lastMeaningfulProgressAt: now,
+    visitedRegions: new Map([["0,0", 1]]),
+  };
+}
+
+function formatTime(milliseconds: number): string {
+  const totalSeconds = Math.max(0, Math.floor(milliseconds / 1_000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+}
+
+function wordCount(value: string): number {
+  return value.trim().split(/\s+/).filter(Boolean).length;
+}
+
+export default function EchoGame() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const frameRef = useRef<number | null>(null);
+  const phaseRef = useRef<GamePhase>("intro");
+  const playerRef = useRef<Point>({ x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 });
+  const keysRef = useRef(new Set<string>());
+  const pulsesRef = useRef<Pulse[]>([]);
+  const ripplesRef = useRef<Ripple[]>([]);
+  const trailRef = useRef<TrailPoint[]>([]);
+  const revealsRef = useRef(new Map<string, number>());
+  const lastEchoRef = useRef(-Infinity);
+  const lastFrameRef = useRef(0);
+  const lastTrailRef = useRef(0);
+  const lastTelemetryRef = useRef(0);
+  const lastAgentCheckRef = useRef(0);
+  const lastHintAtRef = useRef(0);
+  const startedAtRef = useRef(0);
+  const wonAtRef = useRef(0);
+  const previousBestDistanceRef = useRef(Infinity);
+  const lastCollisionCueRef = useRef(-Infinity);
+  const lastProximityToneRef = useRef(-Infinity);
+  const hintCountRef = useRef(0);
+  const unsuccessfulHintsRef = useRef(0);
+  const telemetryRef = useRef<Telemetry>(createTelemetry(0));
+  const pendingHintRef = useRef<AbortController | null>(null);
+  const debugRef = useRef(false);
+  const reducedMotionRef = useRef(false);
+  const mutedRef = useRef(false);
+  const volumeRef = useRef(0.45);
+  const audioRef = useRef<AudioContext | null>(null);
+  const ambientRef = useRef<{ oscillator: OscillatorNode; gain: GainNode } | null>(null);
+
+  const [phase, setPhase] = useState<GamePhase>("intro");
+  const [hint, setHint] = useState<AgentHint>({
+    hint: "Listen to the space around you.",
+    intent: "encouragement",
+  });
+  const [guideStatus, setGuideStatus] = useState<"quiet" | "listening" | "speaking">(
+    "quiet",
+  );
+  const [cooldownLeft, setCooldownLeft] = useState(0);
+  const [debug, setDebug] = useState(false);
+  const [debugTrigger, setDebugTrigger] = useState("Waiting for play");
+  const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(0.45);
+  const [stats, setStats] = useState({
+    duration: 0,
+    echoes: 0,
+    distance: 0,
+    hints: 0,
+  });
+
+  const setGamePhase = useCallback((next: GamePhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
+  const ensureAudio = useCallback(() => {
+    if (typeof window === "undefined") return null;
+    if (!audioRef.current) {
+      const AudioContextClass = window.AudioContext;
+      audioRef.current = new AudioContextClass();
+    }
+    if (audioRef.current.state === "suspended") void audioRef.current.resume();
+    return audioRef.current;
+  }, []);
+
+  const tone = useCallback(
+    (
+      frequency: number,
+      duration: number,
+      gainAmount: number,
+      type: OscillatorType = "sine",
+      endFrequency?: number,
+    ) => {
+      if (mutedRef.current) return;
+      const audio = ensureAudio();
+      if (!audio) return;
+      const oscillator = audio.createOscillator();
+      const gainNode = audio.createGain();
+      oscillator.type = type;
+      oscillator.frequency.setValueAtTime(frequency, audio.currentTime);
+      if (endFrequency) {
+        oscillator.frequency.exponentialRampToValueAtTime(
+          endFrequency,
+          audio.currentTime + duration,
+        );
+      }
+      gainNode.gain.setValueAtTime(0.0001, audio.currentTime);
+      gainNode.gain.exponentialRampToValueAtTime(
+        Math.max(0.0001, gainAmount * volumeRef.current),
+        audio.currentTime + 0.015,
+      );
+      gainNode.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + duration);
+      oscillator.connect(gainNode).connect(audio.destination);
+      oscillator.start();
+      oscillator.stop(audio.currentTime + duration + 0.02);
+    },
+    [ensureAudio],
+  );
+
+  const startAmbient = useCallback(() => {
+    if (mutedRef.current || ambientRef.current) return;
+    const audio = ensureAudio();
+    if (!audio) return;
+    const oscillator = audio.createOscillator();
+    const gainNode = audio.createGain();
+    oscillator.type = "sine";
+    oscillator.frequency.value = 54;
+    gainNode.gain.value = 0.006 * volumeRef.current;
+    oscillator.connect(gainNode).connect(audio.destination);
+    oscillator.start();
+    ambientRef.current = { oscillator, gain: gainNode };
+  }, [ensureAudio]);
+
+  const stopAmbient = useCallback(() => {
+    if (!ambientRef.current) return;
+    ambientRef.current.oscillator.stop();
+    ambientRef.current = null;
+  }, []);
+
+  const canOccupy = useCallback((x: number, y: number): boolean => {
+    const minX = Math.floor(x - PLAYER_RADIUS);
+    const maxX = Math.floor(x + PLAYER_RADIUS);
+    const minY = Math.floor(y - PLAYER_RADIUS);
+    const maxY = Math.floor(y + PLAYER_RADIUS);
+    for (let cellY = minY; cellY <= maxY; cellY += 1) {
+      for (let cellX = minX; cellX <= maxX; cellX += 1) {
+        if (!isWall(cellX, cellY)) continue;
+        const closestX = Math.max(cellX, Math.min(x, cellX + 1));
+        const closestY = Math.max(cellY, Math.min(y, cellY + 1));
+        const dx = x - closestX;
+        const dy = y - closestY;
+        if (dx * dx + dy * dy < PLAYER_RADIUS * PLAYER_RADIUS) return false;
+      }
+    }
+    return true;
+  }, []);
+
+  const registerCollision = useCallback(
+    (now: number, attemptedX: number, attemptedY: number) => {
+      if (now - lastCollisionCueRef.current < 180) return;
+      lastCollisionCueRef.current = now;
+      const telemetry = telemetryRef.current;
+      telemetry.wallCollisions += 1;
+      telemetry.collisionHistory.push({ x: attemptedX, y: attemptedY, time: now });
+      telemetry.collisionHistory = telemetry.collisionHistory.filter(
+        (collision) => now - collision.time < 30_000,
+      );
+      ripplesRef.current.push({ x: attemptedX, y: attemptedY, startedAt: now });
+      tone(92, 0.09, 0.035, "triangle", 68);
+    },
+    [tone],
+  );
+
+  const emitEcho = useCallback(
+    (now = performance.now()) => {
+      if (phaseRef.current !== "playing" || now - lastEchoRef.current < ECHO_COOLDOWN) {
+        return;
+      }
+      lastEchoRef.current = now;
+      const player = playerRef.current;
+      pulsesRef.current.push({ x: player.x, y: player.y, startedAt: now });
+      telemetryRef.current.echoUses += 1;
+      telemetryRef.current.lastEchoAt = now;
+      setCooldownLeft(ECHO_COOLDOWN);
+      tone(165, reducedMotionRef.current ? 0.35 : 0.85, 0.06, "sine", 440);
+    },
+    [tone],
+  );
+
+  const requestHint = useCallback(async (trigger: AgentTrigger, navigation: NavigationContext) => {
+    if (!trigger.shouldRequest || pendingHintRef.current || phaseRef.current !== "playing") return;
+    const controller = new AbortController();
+    pendingHintRef.current = controller;
+    setGuideStatus("listening");
+    setDebugTrigger(`${trigger.reason} · ${trigger.severity}`);
+
+    const telemetry = telemetryRef.current;
+    const fallback = localHint(trigger, navigation, unsuccessfulHintsRef.current);
+    const recentDirections = telemetry.movementHistory
+      .slice(-8)
+      .map((sample) => sample.direction)
+      .filter((value) => value !== "idle");
+    const timeout = window.setTimeout(() => controller.abort(), 3_500);
+
+    try {
+      const response = await fetch("/api/echo-guide", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          triggerReason: trigger.reason,
+          severity: trigger.severity,
+          playerCell: navigation.playerCell,
+          relativeExitDirection: navigation.relativeExitDirection,
+          recommendedDirection: navigation.recommendedDirection,
+          pathDistance: navigation.pathDistance,
+          inDeadEnd: navigation.inDeadEnd,
+          nearIntersection: navigation.nearIntersection,
+          recentCollisionCount: navigation.recentCollisionCount,
+          looping: navigation.recentLoopDetected,
+          recentMovementDirections: recentDirections,
+          timeSinceProgress: Math.round(
+            (performance.now() - telemetry.lastMeaningfulProgressAt) / 1_000,
+          ),
+          timeSincePreviousHint: Math.round(
+            (performance.now() - lastHintAtRef.current) / 1_000,
+          ),
+          unsuccessfulHints: unsuccessfulHintsRef.current,
+        }),
+      });
+      if (!response.ok) throw new Error("Guide unavailable");
+      const candidate = (await response.json()) as Partial<AgentHint>;
+      const intents = ["direction", "loop_warning", "collision_help", "encouragement"];
+      if (
+        typeof candidate.hint !== "string" ||
+        wordCount(candidate.hint) > 15 ||
+        candidate.hint.length > 120 ||
+        !intents.includes(candidate.intent ?? "") ||
+        /\b\d+\s*,\s*\d+\b/.test(candidate.hint)
+      ) {
+        throw new Error("Invalid guide response");
+      }
+      if (phaseRef.current === "playing" && pendingHintRef.current === controller) {
+        setHint(candidate as AgentHint);
+      }
+    } catch {
+      if (phaseRef.current === "playing" && pendingHintRef.current === controller) {
+        setHint(fallback);
+      }
+    } finally {
+      window.clearTimeout(timeout);
+      if (pendingHintRef.current === controller) {
+        pendingHintRef.current = null;
+        if (phaseRef.current === "playing") {
+          lastHintAtRef.current = performance.now();
+          hintCountRef.current += 1;
+          unsuccessfulHintsRef.current += 1;
+          setGuideStatus("speaking");
+          window.setTimeout(() => {
+            if (phaseRef.current === "playing") setGuideStatus("quiet");
+          }, 2_200);
+        }
+      }
+    }
+  }, []);
+
+  const resetGame = useCallback(() => {
+    const now = performance.now();
+    pendingHintRef.current?.abort();
+    pendingHintRef.current = null;
+    playerRef.current = { x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 };
+    keysRef.current.clear();
+    pulsesRef.current = [];
+    ripplesRef.current = [];
+    trailRef.current = [];
+    revealsRef.current.clear();
+    lastEchoRef.current = -Infinity;
+    lastFrameRef.current = now;
+    lastTrailRef.current = now;
+    lastTelemetryRef.current = now;
+    lastAgentCheckRef.current = now;
+    startedAtRef.current = now;
+    lastHintAtRef.current = now;
+    previousBestDistanceRef.current = shortestPath(SPAWN).length - 1;
+    hintCountRef.current = 0;
+    unsuccessfulHintsRef.current = 0;
+    telemetryRef.current = createTelemetry(now);
+    setHint({ hint: "Listen to the space around you.", intent: "encouragement" });
+    setGuideStatus("quiet");
+    setDebugTrigger("No trigger yet");
+    setCooldownLeft(0);
+    setGamePhase("playing");
+    startAmbient();
+    window.setTimeout(() => canvasRef.current?.focus(), 0);
+  }, [setGamePhase, startAmbient]);
+
+  useEffect(() => {
+    debugRef.current = debug;
+  }, [debug]);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+    if (muted) stopAmbient();
+    else if (phaseRef.current === "playing") startAmbient();
+  }, [muted, startAmbient, stopAmbient]);
+
+  useEffect(() => {
+    volumeRef.current = volume;
+    if (ambientRef.current && audioRef.current) {
+      ambientRef.current.gain.gain.setTargetAtTime(
+        0.006 * volume,
+        audioRef.current.currentTime,
+        0.05,
+      );
+    }
+  }, [volume]);
+
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => {
+      reducedMotionRef.current = media.matches;
+    };
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (phaseRef.current !== "playing") return;
+      const target = event.target as HTMLElement | null;
+      if (target?.matches("button, input, summary, select, textarea")) return;
+      const key = event.key.toLowerCase();
+      if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(key)) {
+        event.preventDefault();
+      }
+      if (key === " " && !event.repeat) emitEcho();
+      else keysRef.current.add(key);
+    };
+    const handleKeyUp = (event: KeyboardEvent) => keysRef.current.delete(event.key.toLowerCase());
+    const handleBlur = () => keysRef.current.clear();
+    window.addEventListener("keydown", handleKeyDown, { passive: false });
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", handleBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", handleBlur);
+    };
+  }, [emitEcho]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+
+    const render = (now: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const displayWidth = Math.max(1, Math.round(rect.width * dpr));
+      const displayHeight = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== displayWidth || canvas.height !== displayHeight) {
+        canvas.width = displayWidth;
+        canvas.height = displayHeight;
+      }
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const width = rect.width;
+      const height = rect.height;
+      const scale = Math.min(width / COLS, height / ROWS);
+      const offsetX = (width - COLS * scale) / 2;
+      const offsetY = (height - ROWS * scale) / 2;
+      const delta = Math.min(0.035, Math.max(0, (now - lastFrameRef.current) / 1_000));
+      lastFrameRef.current = now;
+
+      if (phaseRef.current === "playing") {
+        let xInput = 0;
+        let yInput = 0;
+        if (keysRef.current.has("a") || keysRef.current.has("arrowleft")) xInput -= 1;
+        if (keysRef.current.has("d") || keysRef.current.has("arrowright")) xInput += 1;
+        if (keysRef.current.has("w") || keysRef.current.has("arrowup")) yInput -= 1;
+        if (keysRef.current.has("s") || keysRef.current.has("arrowdown")) yInput += 1;
+        const magnitude = Math.hypot(xInput, yInput);
+        const player = playerRef.current;
+        const oldX = player.x;
+        const oldY = player.y;
+        if (magnitude > 0) {
+          xInput /= magnitude;
+          yInput /= magnitude;
+          const moveX = xInput * MOVE_SPEED * delta;
+          const moveY = yInput * MOVE_SPEED * delta;
+          if (canOccupy(player.x + moveX, player.y)) player.x += moveX;
+          else registerCollision(now, player.x + Math.sign(moveX) * 0.28, player.y);
+          if (canOccupy(player.x, player.y + moveY)) player.y += moveY;
+          else registerCollision(now, player.x, player.y + Math.sign(moveY) * 0.28);
+
+          telemetryRef.current.movementDirection =
+            Math.abs(xInput) > Math.abs(yInput)
+              ? xInput > 0
+                ? "east"
+                : "west"
+              : yInput > 0
+                ? "south"
+                : "north";
+          const travelled = Math.hypot(player.x - oldX, player.y - oldY);
+          telemetryRef.current.totalDistance += travelled;
+          if (travelled > 0.001 && now - lastTrailRef.current > 75) {
+            trailRef.current.push({ x: oldX, y: oldY, time: now });
+            lastTrailRef.current = now;
+            if (Math.floor(now / 420) !== Math.floor((now - delta * 1_000) / 420)) {
+              tone(108, 0.055, 0.012, "sine", 96);
+            }
+          }
+        } else {
+          telemetryRef.current.movementDirection = "idle";
+        }
+
+        if (now - lastTelemetryRef.current > 500) {
+          const cell = worldToCell(player);
+          const pathDistance = Math.max(0, shortestPath(cell).length - 1);
+          const telemetry = telemetryRef.current;
+          telemetry.playerPosition = { ...player };
+          telemetry.distanceToExit = pathDistance;
+          telemetry.movementHistory.push({
+            x: player.x,
+            y: player.y,
+            time: now,
+            direction: telemetry.movementDirection,
+            distanceToExit: pathDistance,
+          });
+          telemetry.movementHistory = telemetry.movementHistory.filter(
+            (sample) => now - sample.time < 30_000,
+          );
+          telemetry.distanceHistory.push({ time: now, distance: pathDistance });
+          telemetry.distanceHistory = telemetry.distanceHistory.filter(
+            (sample) => now - sample.time < 30_000,
+          );
+          const regionKey = `${Math.floor(cell.x / 3)},${Math.floor(cell.y / 3)}`;
+          telemetry.visitedRegions.set(regionKey, (telemetry.visitedRegions.get(regionKey) ?? 0) + 1);
+          if (pathDistance <= previousBestDistanceRef.current - 2) {
+            previousBestDistanceRef.current = pathDistance;
+            telemetry.lastMeaningfulProgressAt = now;
+            unsuccessfulHintsRef.current = 0;
+          }
+          if (pathDistance <= 7 && now - lastProximityToneRef.current > 2_300) {
+            lastProximityToneRef.current = now;
+            tone(520 + (7 - pathDistance) * 25, 0.22, 0.018, "sine", 620);
+          }
+          lastTelemetryRef.current = now;
+        }
+
+        if (now - lastAgentCheckRef.current > 1_000) {
+          const telemetry = telemetryRef.current;
+          const trigger = shouldRequestAgentHint(
+            telemetry,
+            now,
+            lastHintAtRef.current,
+            startedAtRef.current,
+          );
+          if (trigger.shouldRequest) {
+            const loop = detectLoop(telemetry, now);
+            const navigation = getNavigationContext(player, telemetry, loop);
+            void requestHint(trigger, navigation);
+          }
+          lastAgentCheckRef.current = now;
+        }
+
+        const exitDistance = Math.hypot(player.x - (EXIT.x + 0.5), player.y - (EXIT.y + 0.5));
+        if (exitDistance < 0.38) {
+          wonAtRef.current = now;
+          pendingHintRef.current?.abort();
+          pendingHintRef.current = null;
+          keysRef.current.clear();
+          stopAmbient();
+          tone(392, 0.9, 0.055, "sine", 784);
+          setStats({
+            duration: now - startedAtRef.current,
+            echoes: telemetryRef.current.echoUses,
+            distance: telemetryRef.current.totalDistance,
+            hints: hintCountRef.current,
+          });
+          setGuideStatus("quiet");
+          setGamePhase("won");
+        }
+      }
+
+      const cooldown = Math.max(0, ECHO_COOLDOWN - (now - lastEchoRef.current));
+      setCooldownLeft((previous) =>
+        Math.abs(previous - cooldown) > 70 || cooldown === 0 ? cooldown : previous,
+      );
+
+      context.clearRect(0, 0, width, height);
+      context.fillStyle = "#05080b";
+      context.fillRect(0, 0, width, height);
+
+      const player = playerRef.current;
+      pulsesRef.current = pulsesRef.current.filter((pulse) => now - pulse.startedAt <= ECHO_DURATION);
+      ripplesRef.current = ripplesRef.current.filter((ripple) => now - ripple.startedAt <= 430);
+      trailRef.current = trailRef.current.filter((point) => now - point.time <= 900);
+
+      for (const pulse of pulsesRef.current) {
+        const progress = Math.min(1, (now - pulse.startedAt) / ECHO_DURATION);
+        const easedProgress = reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2);
+        const radius = easedProgress * ECHO_RADIUS;
+        for (let y = 0; y < ROWS; y += 1) {
+          for (let x = 0; x < COLS; x += 1) {
+            if (MAZE[y][x] !== "1") continue;
+            const distance = Math.hypot(x + 0.5 - pulse.x, y + 0.5 - pulse.y);
+            if (Math.abs(distance - radius) < (reducedMotionRef.current ? ECHO_RADIUS : 0.62)) {
+              revealsRef.current.set(`${x},${y}`, now + REVEAL_DURATION);
+            }
+          }
+        }
+      }
+
+      const victoryReveal =
+        phaseRef.current === "won"
+          ? Math.min(7, 1.4 + ((now - wonAtRef.current) / 1_000) * 3.2)
+          : 0;
+
+      for (let y = 0; y < ROWS; y += 1) {
+        for (let x = 0; x < COLS; x += 1) {
+          if (MAZE[y][x] !== "1") continue;
+          const distance = Math.hypot(x + 0.5 - player.x, y + 0.5 - player.y);
+          const remaining = (revealsRef.current.get(`${x},${y}`) ?? 0) - now;
+          let alpha = debugRef.current ? 0.42 : 0;
+          if (distance < 1.28) alpha = Math.max(alpha, (1.28 - distance) * 0.36);
+          if (remaining > 0) alpha = Math.max(alpha, 0.12 + (remaining / REVEAL_DURATION) * 0.7);
+          if (victoryReveal > 0 && distance < victoryReveal) {
+            alpha = Math.max(alpha, Math.min(0.74, 0.2 + (victoryReveal - distance) * 0.12));
+          }
+          if (alpha <= 0.01) continue;
+          context.fillStyle = `rgba(116, 225, 236, ${alpha.toFixed(3)})`;
+          const inset = scale * 0.1;
+          context.fillRect(
+            offsetX + x * scale + inset,
+            offsetY + y * scale + inset,
+            scale - inset * 2,
+            scale - inset * 2,
+          );
+        }
+      }
+
+      const exitDistance = Math.hypot(EXIT.x + 0.5 - player.x, EXIT.y + 0.5 - player.y);
+      let exitAlpha = debugRef.current ? 0.55 : 0;
+      if (exitDistance < 1.8) exitAlpha = Math.max(exitAlpha, 0.2 + (1.8 - exitDistance) * 0.4);
+      for (const pulse of pulsesRef.current) {
+        const progress = Math.min(1, (now - pulse.startedAt) / ECHO_DURATION);
+        const radius = (reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2)) * ECHO_RADIUS;
+        if (Math.abs(exitDistance - radius) < 0.72) exitAlpha = 0.8;
+      }
+      if (phaseRef.current === "won") exitAlpha = 1;
+      if (exitAlpha > 0) {
+        const cx = offsetX + (EXIT.x + 0.5) * scale;
+        const cy = offsetY + (EXIT.y + 0.5) * scale;
+        context.strokeStyle = `rgba(184, 255, 231, ${exitAlpha})`;
+        context.lineWidth = Math.max(1, scale * 0.09);
+        context.beginPath();
+        context.arc(cx, cy, scale * 0.28, 0, Math.PI * 2);
+        context.stroke();
+        context.beginPath();
+        context.arc(cx, cy, scale * 0.08, 0, Math.PI * 2);
+        context.fillStyle = `rgba(184, 255, 231, ${exitAlpha})`;
+        context.fill();
+      }
+
+      for (const trail of trailRef.current) {
+        const age = (now - trail.time) / 900;
+        context.beginPath();
+        context.arc(
+          offsetX + trail.x * scale,
+          offsetY + trail.y * scale,
+          scale * 0.09 * (1 - age * 0.5),
+          0,
+          Math.PI * 2,
+        );
+        context.fillStyle = `rgba(192, 251, 255, ${Math.max(0, 0.28 * (1 - age))})`;
+        context.fill();
+      }
+
+      for (const pulse of pulsesRef.current) {
+        const progress = Math.min(1, (now - pulse.startedAt) / ECHO_DURATION);
+        const easedProgress = reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2);
+        const radius = easedProgress * ECHO_RADIUS * scale;
+        context.beginPath();
+        context.arc(offsetX + pulse.x * scale, offsetY + pulse.y * scale, radius, 0, Math.PI * 2);
+        context.strokeStyle = `rgba(132, 238, 246, ${0.65 * (1 - progress)})`;
+        context.lineWidth = Math.max(1, scale * 0.08);
+        context.stroke();
+      }
+
+      for (const ripple of ripplesRef.current) {
+        const progress = Math.min(1, (now - ripple.startedAt) / 430);
+        context.beginPath();
+        context.arc(
+          offsetX + ripple.x * scale,
+          offsetY + ripple.y * scale,
+          scale * (0.12 + progress * 0.36),
+          0,
+          Math.PI * 2,
+        );
+        context.strokeStyle = `rgba(255, 214, 155, ${0.42 * (1 - progress)})`;
+        context.lineWidth = Math.max(1, scale * 0.055);
+        context.stroke();
+      }
+
+      const px = offsetX + player.x * scale;
+      const py = offsetY + player.y * scale;
+      const halo = context.createRadialGradient(px, py, 0, px, py, scale * 0.9);
+      halo.addColorStop(0, "rgba(204, 255, 255, 0.22)");
+      halo.addColorStop(1, "rgba(204, 255, 255, 0)");
+      context.fillStyle = halo;
+      context.beginPath();
+      context.arc(px, py, scale * 0.9, 0, Math.PI * 2);
+      context.fill();
+      context.beginPath();
+      context.arc(px, py, scale * PLAYER_RADIUS, 0, Math.PI * 2);
+      context.fillStyle = "#ecffff";
+      context.shadowColor = "rgba(149, 244, 251, 0.9)";
+      context.shadowBlur = scale * 0.42;
+      context.fill();
+      context.shadowBlur = 0;
+
+      frameRef.current = requestAnimationFrame(render);
+    };
+
+    frameRef.current = requestAnimationFrame(render);
+    return () => {
+      if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+    };
+  }, [canOccupy, registerCollision, requestHint, setGamePhase, stopAmbient, tone]);
+
+  useEffect(() => {
+    return () => {
+      pendingHintRef.current?.abort();
+      stopAmbient();
+      void audioRef.current?.close();
+    };
+  }, [stopAmbient]);
+
+  const touchMove = (direction: Direction, pressed: boolean) => {
+    const key =
+      direction === "north"
+        ? "arrowup"
+        : direction === "south"
+          ? "arrowdown"
+          : direction === "east"
+            ? "arrowright"
+            : "arrowleft";
+    if (pressed) keysRef.current.add(key);
+    else keysRef.current.delete(key);
+  };
+
+  return (
+    <main className="game-shell">
+      <header className="topbar">
+        <div className="brand-lockup">
+          <span className="brand-mark" aria-hidden="true" />
+          <div>
+            <p className="eyebrow">A sound-shaped maze</p>
+            <h1>ECHO STEPS</h1>
+          </div>
+        </div>
+        <div className="audio-controls" aria-label="Audio controls">
+          <button
+            className="text-button"
+            type="button"
+            aria-pressed={muted}
+            onClick={() => setMuted((value) => !value)}
+          >
+            {muted ? "Sound off" : "Sound on"}
+          </button>
+          <label className="volume-control">
+            <span>Volume</span>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              value={volume}
+              onChange={(event) => setVolume(Number(event.target.value))}
+              aria-label="Game volume"
+            />
+          </label>
+        </div>
+      </header>
+
+      <section className="experience" aria-label="Echo Steps game">
+        <div className="world-panel">
+          <canvas
+            ref={canvasRef}
+            className="game-canvas"
+            tabIndex={0}
+            aria-label="Dark maze game area. Use WASD or arrow keys to move and Space to echo."
+            onPointerDown={() => canvasRef.current?.focus()}
+          />
+
+          {phase === "intro" && (
+            <div className="screen-overlay intro-screen">
+              <div className="intro-copy">
+                <p className="eyebrow">Find your way through the darkness</p>
+                <h2>Listen for the shape of the path.</h2>
+                <p>
+                  You can barely see the maze around you. Sound-like pulses briefly reveal
+                  nearby geometry.
+                </p>
+                <div className="control-list" aria-label="Game controls">
+                  <div><kbd>WASD</kbd><span>or arrow keys to move</span></div>
+                  <div><kbd>SPACE</kbd><span>emit an echo</span></div>
+                </div>
+                <p className="guide-note">
+                  Echo Guide offers occasional hints only when you appear to be lost.
+                </p>
+                <button className="primary-button" type="button" onClick={resetGame}>
+                  Enter the maze <span aria-hidden="true">→</span>
+                </button>
+                <p className="disclaimer">
+                  Echo Steps is an accessibility-inspired game mechanic. It is not intended
+                  to simulate the full experience of living with low vision.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {phase === "won" && (
+            <div className="screen-overlay victory-screen" role="dialog" aria-modal="true">
+              <div className="victory-copy">
+                <p className="eyebrow">The passage opens</p>
+                <h2>You found the way out.</h2>
+                <p className="victory-lead">No score. Just the path you made through the dark.</p>
+                <dl className="stats-grid">
+                  <div><dt>Time exploring</dt><dd>{formatTime(stats.duration)}</dd></div>
+                  <div><dt>Echoes used</dt><dd>{stats.echoes}</dd></div>
+                  <div><dt>Distance travelled</dt><dd>{Math.round(stats.distance)} steps</dd></div>
+                  <div><dt>Guide hints</dt><dd>{stats.hints}</dd></div>
+                </dl>
+                <button className="primary-button" type="button" onClick={resetGame}>
+                  Explore again <span aria-hidden="true">↻</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <aside className="guide-panel" aria-live="polite" aria-atomic="true">
+          <div className="guide-heading">
+            <div>
+              <p className="eyebrow">Navigation companion</p>
+              <h2>Echo Guide</h2>
+            </div>
+            <span className={`status-dot status-${guideStatus}`} aria-hidden="true" />
+          </div>
+          <div className="guide-status">
+            {guideStatus === "listening" ? "listening" : guideStatus === "speaking" ? "signal found" : "quiet"}
+          </div>
+          <blockquote key={hint.hint}>“{hint.hint}”</blockquote>
+          <div className="guide-footer">
+            <span>Hints preserve exploration.</span>
+            <span className="signal-bars" aria-hidden="true"><i /><i /><i /></span>
+          </div>
+        </aside>
+      </section>
+
+      <footer className="hud">
+        <div className="echo-meter" aria-live="polite">
+          <span className="echo-ring" style={{ "--cooldown": `${1 - cooldownLeft / ECHO_COOLDOWN}` } as CSSProperties}>
+            <i />
+          </span>
+          <span><b>ECHO</b><small>{cooldownLeft > 0 ? `${(cooldownLeft / 1_000).toFixed(1)}s` : "Ready"}</small></span>
+        </div>
+        <button
+          type="button"
+          className="echo-button"
+          disabled={phase !== "playing" || cooldownLeft > 0}
+          onClick={() => emitEcho()}
+        >
+          Echo <kbd>Space</kbd>
+        </button>
+        <div className="hud-controls" aria-label="Movement controls">
+          <span><kbd>WASD</kbd> Move</span>
+          <span><kbd>SPACE</kbd> Echo</span>
+        </div>
+      </footer>
+
+      <div className="touch-controls" aria-label="Touch movement controls">
+        <button type="button" aria-label="Move north" onPointerDown={() => touchMove("north", true)} onPointerUp={() => touchMove("north", false)} onPointerCancel={() => touchMove("north", false)}>↑</button>
+        <button type="button" aria-label="Move west" onPointerDown={() => touchMove("west", true)} onPointerUp={() => touchMove("west", false)} onPointerCancel={() => touchMove("west", false)}>←</button>
+        <button type="button" aria-label="Echo" onClick={() => emitEcho()}>◉</button>
+        <button type="button" aria-label="Move east" onPointerDown={() => touchMove("east", true)} onPointerUp={() => touchMove("east", false)} onPointerCancel={() => touchMove("east", false)}>→</button>
+        <button type="button" aria-label="Move south" onPointerDown={() => touchMove("south", true)} onPointerUp={() => touchMove("south", false)} onPointerCancel={() => touchMove("south", false)}>↓</button>
+      </div>
+
+      <details className="developer-panel">
+        <summary>Developer</summary>
+        <label>
+          <input type="checkbox" checked={debug} onChange={(event) => setDebug(event.target.checked)} />
+          Debug visibility
+        </label>
+        <p>Agent trigger: {debugTrigger}</p>
+      </details>
+    </main>
+  );
+}
