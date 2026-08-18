@@ -3,6 +3,10 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { AudioManager, type FacingDirection } from "./audio/AudioManager";
 import {
+  probeDirectionalObstacles,
+  selectInformativeObstacleProbes,
+} from "./audio/DirectionalObstacleProbe";
+import {
   COLS,
   EXIT,
   MAZE,
@@ -43,6 +47,8 @@ const ECHO_RADIUS = 6.3;
 const PLAYER_RADIUS = 0.22;
 const MOVE_SPEED = 2.85;
 const REVEAL_DURATION = 1_500;
+const OBSTACLE_PROBE_INTERVAL = 580;
+const OBSTACLE_PROBE_RANGE = 4.5;
 
 function createTelemetry(now: number): Telemetry {
   const initialPath = shortestPath(SPAWN).length - 1;
@@ -86,6 +92,7 @@ export default function EchoGame() {
   const lastEchoRef = useRef(-Infinity);
   const lastFrameRef = useRef(0);
   const lastTrailRef = useRef(0);
+  const lastObstacleProbeRef = useRef(-Infinity);
   const lastTelemetryRef = useRef(0);
   const lastAgentCheckRef = useRef(0);
   const lastHintAtRef = useRef(0);
@@ -366,6 +373,7 @@ export default function EchoGame() {
     lastEchoRef.current = -Infinity;
     lastFrameRef.current = now;
     lastTrailRef.current = now;
+    lastObstacleProbeRef.current = -Infinity;
     lastTelemetryRef.current = now;
     lastAgentCheckRef.current = now;
     startedAtRef.current = now;
@@ -477,6 +485,7 @@ export default function EchoGame() {
         const player = playerRef.current;
         const oldX = player.x;
         const oldY = player.y;
+        let travelled = 0;
         if (magnitude > 0) {
           xInput /= magnitude;
           yInput /= magnitude;
@@ -495,13 +504,13 @@ export default function EchoGame() {
               : yInput > 0
                 ? "south"
                 : "north";
-          const travelled = Math.hypot(player.x - oldX, player.y - oldY);
+          travelled = Math.hypot(player.x - oldX, player.y - oldY);
           telemetryRef.current.totalDistance += travelled;
           if (travelled > 0.001 && now - lastTrailRef.current > 75) {
             trailRef.current.push({ x: oldX, y: oldY, time: now });
             lastTrailRef.current = now;
             if (Math.floor(now / 420) !== Math.floor((now - delta * 1_000) / 420)) {
-              tone(108, 0.055, 0.012, "sine", 96);
+              tone(92, 0.04, 0.005, "sine", 82);
             }
           }
         } else {
@@ -512,6 +521,45 @@ export default function EchoGame() {
           player,
           telemetryRef.current.movementDirection,
         );
+
+        if (
+          travelled > 0.001 &&
+          now - lastObstacleProbeRef.current >= OBSTACLE_PROBE_INTERVAL
+        ) {
+          const manager = audioManagerRef.current;
+          if (manager) {
+            const probes = probeDirectionalObstacles(
+              player,
+              manager.currentFacingDirection,
+              isWall,
+              OBSTACLE_PROBE_RANGE,
+            );
+            const informativeProbes = selectInformativeObstacleProbes(probes, 2);
+            informativeProbes.forEach((probe, index) => {
+              const strength = Math.max(
+                0,
+                Math.min(1, (probe.proximity - 0.18) / 0.82),
+              );
+              const frequency = 205 + 405 * strength;
+              manager.playSpatialCue({
+                position: {
+                  x: probe.hitPosition.x,
+                  y: 0,
+                  z: probe.hitPosition.y,
+                },
+                frequency,
+                endFrequency: frequency * (1.04 + strength * 0.04),
+                duration: 0.065 + strength * 0.035,
+                gain: 0.007 + Math.pow(strength, 1.25) * 0.04,
+                type: "sine",
+                delay: index * 0.095,
+                refDistance: 0.9,
+                maxDistance: OBSTACLE_PROBE_RANGE + 1,
+              });
+            });
+          }
+          lastObstacleProbeRef.current = now;
+        }
 
         if (now - lastTelemetryRef.current > 500) {
           const cell = worldToCell(player);
