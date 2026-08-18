@@ -328,6 +328,15 @@ canvas:focus-visible {
   gap: 7px;
 }
 
+.spatial-audio-debug dl .spatial-debug-wide {
+  grid-column: 1 / -1;
+}
+
+.spatial-debug-wide dd {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .spatial-audio-debug dt,
 .spatial-audio-debug dd {
   margin: 0;
@@ -1308,9 +1317,24 @@ kbd {
   font-size: 0.65rem;
 }
 
-.developer-panel summary {
-  cursor: pointer;
-  user-select: none;
+.developer-mode-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(155, 217, 224, 0.1);
+  color: #9ab3b6;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.developer-mode-heading button {
+  min-width: 42px;
+  padding: 4px 8px;
+  border: 1px solid rgba(150, 238, 244, 0.28);
+  color: #b9e8ea;
+  font-size: 0.58rem;
 }
 
 .developer-panel label {
@@ -1323,6 +1347,26 @@ kbd {
 .developer-panel p {
   margin: 4px 0 0;
   line-height: 1.35;
+}
+
+.developer-reset-button {
+  width: 100%;
+  min-height: 31px;
+  margin: 9px 0 5px;
+  border: 1px solid rgba(255, 205, 119, 0.22);
+  color: #e5ca99;
+  font-size: 0.61rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.developer-reset-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.36;
+}
+
+.developer-shortcut kbd {
+  color: #a8c7ca;
 }
 
 .developer-audio-readout {

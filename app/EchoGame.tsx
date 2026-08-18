@@ -49,6 +49,7 @@ import {
 } from "./game";
 import { canTransitionGameState, type GameState } from "./game-state";
 import { GAMEPLAY_HELP, shouldOpenGameplayHelp } from "./gameplay-help";
+import { formatNearbyWalls, shouldToggleDeveloperMode } from "./developer-mode";
 import {
   shouldOpenRestartConfirmation,
   shouldResumeAfterRestartCancel,
@@ -173,7 +174,10 @@ export default function EchoGame() {
   const lastRunCellRef = useRef(`${SPAWN.x},${SPAWN.y}`);
   const recentRunCellVisitsRef = useRef(new Map([[`${SPAWN.x},${SPAWN.y}`, 0]]));
   const pendingHintRef = useRef<AbortController | null>(null);
-  const debugRef = useRef(false);
+  const developerModeRef = useRef(false);
+  const showCompleteMazeRef = useRef(false);
+  const showShortestPathRef = useRef(false);
+  const highlightExitRef = useRef(false);
   const reducedMotionRef = useRef(false);
   const mutedRef = useRef(!DEFAULT_AUDIO_SETTINGS.masterEnabled);
   const volumeRef = useRef(DEFAULT_AUDIO_SETTINGS.masterVolume);
@@ -202,7 +206,10 @@ export default function EchoGame() {
     "quiet",
   );
   const [cooldownLeft, setCooldownLeft] = useState(0);
-  const [debug, setDebug] = useState(false);
+  const [developerMode, setDeveloperMode] = useState(false);
+  const [showCompleteMaze, setShowCompleteMaze] = useState(false);
+  const [showShortestPath, setShowShortestPath] = useState(false);
+  const [highlightExit, setHighlightExit] = useState(false);
   const [debugTrigger, setDebugTrigger] = useState("Waiting for play");
   const [muted, setMuted] = useState(!DEFAULT_AUDIO_SETTINGS.masterEnabled);
   const [volume, setVolume] = useState(DEFAULT_AUDIO_SETTINGS.masterVolume);
@@ -236,7 +243,6 @@ export default function EchoGame() {
     useState<CardinalDirection | "NONE">("NONE");
   const [audioPriority, setAudioPriority] = useState<AudioPriority>("NONE");
   const [audioOutput, setAudioOutput] = useState("NONE");
-  const [showSpatialDebug, setShowSpatialDebug] = useState(true);
   const [blindNavigationTest, setBlindNavigationTest] = useState(false);
   const [audioDebug, setAudioDebug] = useState({
     x: SPAWN.x + 0.5,
@@ -675,9 +681,23 @@ export default function EchoGame() {
     blindNavigationRef.current = enabled;
     setBlindNavigationTest(enabled);
     revealsRef.current.clear();
-    if (enabled) setShowSpatialDebug(false);
     window.setTimeout(() => canvasRef.current?.focus(), 0);
   }, []);
+
+  const setDeveloperModeEnabled = useCallback(
+    (enabled: boolean) => {
+      developerModeRef.current = enabled;
+      setDeveloperMode(enabled);
+      if (!enabled) handleBlindNavigationTest(false);
+    },
+    [handleBlindNavigationTest],
+  );
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("debug") !== "1") return;
+    const timer = window.setTimeout(() => setDeveloperModeEnabled(true), 0);
+    return () => window.clearTimeout(timer);
+  }, [setDeveloperModeEnabled]);
 
   const handleTestAudio = useCallback(() => {
     mutedRef.current = false;
@@ -1100,6 +1120,52 @@ export default function EchoGame() {
     transitionTo("PLAYING");
   }, [confirmAudioFirstReady, initializeRun, transitionTo]);
 
+  const resetPlayerForDebug = useCallback(() => {
+    if (
+      !developerModeRef.current ||
+      (gameStateRef.current !== "PLAYING" && gameStateRef.current !== "PAUSED")
+    ) {
+      return;
+    }
+    const now = performance.now();
+    const spawnPosition = { x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 };
+    const path = shortestPath(SPAWN);
+    const walls = detectNearbyWalls(spawnPosition, isWall);
+
+    keysRef.current.clear();
+    cancelGameplaySequence();
+    wallSchedulerRef.current.reset();
+    playerRef.current = spawnPosition;
+    pulsesRef.current = [];
+    ripplesRef.current = [];
+    trailRef.current = [];
+    revealsRef.current.clear();
+    nearbyWallsRef.current = walls;
+    lastWallAnalysisRef.current = now;
+    lastFrameRef.current = now;
+    lastRunCellRef.current = `${SPAWN.x},${SPAWN.y}`;
+
+    telemetryRef.current.playerPosition = { ...spawnPosition };
+    telemetryRef.current.movementDirection = "idle";
+    telemetryRef.current.distanceToExit = Math.max(0, path.length - 1);
+
+    setPlayerCell(SPAWN);
+    setNearbyWalls(walls);
+    setCurrentCollision("NONE");
+    setShortestPathLength(Math.max(0, path.length - 1));
+    setEchoNextDirection(createEchoBreadcrumb(path, isWall)[0] ?? "NONE");
+    setAudioPriority("NONE");
+    setAudioOutput("NONE");
+    audioManagerRef.current?.setGameplayPriority("NONE");
+    audioManagerRef.current?.updateListenerFromPlayer(spawnPosition, "idle");
+    audioManagerRef.current?.updateExitProximity(
+      Math.hypot(EXIT.x + 0.5 - spawnPosition.x, EXIT.y + 0.5 - spawnPosition.y),
+    );
+    if (gameStateRef.current === "PLAYING") {
+      window.setTimeout(() => canvasRef.current?.focus(), 0);
+    }
+  }, [cancelGameplaySequence]);
+
   const requestRestartConfirmation = useCallback(() => {
     const state = gameStateRef.current;
     if (state !== "PLAYING" && state !== "PAUSED") return;
@@ -1161,8 +1227,16 @@ export default function EchoGame() {
   );
 
   useEffect(() => {
-    debugRef.current = debug;
-  }, [debug]);
+    showCompleteMazeRef.current = showCompleteMaze;
+  }, [showCompleteMaze]);
+
+  useEffect(() => {
+    showShortestPathRef.current = showShortestPath;
+  }, [showShortestPath]);
+
+  useEffect(() => {
+    highlightExitRef.current = highlightExit;
+  }, [highlightExit]);
 
   useEffect(() => {
     mutedRef.current = muted;
@@ -1194,6 +1268,18 @@ export default function EchoGame() {
     const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const key = event.key.toLowerCase();
+      if (
+        shouldToggleDeveloperMode(
+          event.key,
+          event.shiftKey,
+          event.repeat,
+          Boolean(target?.matches("input, select, textarea")),
+        )
+      ) {
+        event.preventDefault();
+        setDeveloperModeEnabled(!developerMode);
+        return;
+      }
       if (key === "escape" && !event.repeat) {
         if (gameStateRef.current === "PLAYING") pauseGame();
         else if (gameStateRef.current === "PAUSED" && pausePanel === "restart-confirm") {
@@ -1263,6 +1349,8 @@ export default function EchoGame() {
     prepareTutorialNavigationAudio,
     requestRestartConfirmation,
     resumeGame,
+    developerMode,
+    setDeveloperModeEnabled,
     showGameplayHelp,
   ]);
 
@@ -1567,7 +1655,8 @@ export default function EchoGame() {
           if (MAZE[y][x] !== "1") continue;
           const distance = Math.hypot(x + 0.5 - player.x, y + 0.5 - player.y);
           const remaining = (revealsRef.current.get(`${x},${y}`) ?? 0) - timelineNow;
-          let alpha = debugRef.current ? 0.42 : 0;
+          let alpha =
+            developerModeRef.current && showCompleteMazeRef.current ? 0.42 : 0;
           if (!audioFirst) {
             const localRadius = 1.28;
             const localStrength = 0.36;
@@ -1600,7 +1689,8 @@ export default function EchoGame() {
       }
 
       const exitDistance = Math.hypot(EXIT.x + 0.5 - player.x, EXIT.y + 0.5 - player.y);
-      let exitAlpha = !audioFirst && debugRef.current ? 0.55 : 0;
+      let exitAlpha =
+        developerModeRef.current && highlightExitRef.current ? 0.92 : 0;
       if (!audioFirst && exitDistance < 1.8) {
         exitAlpha = Math.max(
           exitAlpha,
@@ -1629,6 +1719,29 @@ export default function EchoGame() {
         context.arc(cx, cy, scale * 0.08, 0, Math.PI * 2);
         context.fillStyle = `rgba(184, 255, 231, ${exitAlpha})`;
         context.fill();
+      }
+
+      if (
+        developerModeRef.current &&
+        showShortestPathRef.current &&
+        !blindTest
+      ) {
+        const debugPath = shortestPath(worldToCell(player));
+        if (debugPath.length > 1) {
+          context.save();
+          context.beginPath();
+          debugPath.forEach((cell, index) => {
+            const x = offsetX + (cell.x + 0.5) * scale;
+            const y = offsetY + (cell.y + 0.5) * scale;
+            if (index === 0) context.moveTo(x, y);
+            else context.lineTo(x, y);
+          });
+          context.strokeStyle = "rgba(255, 205, 119, 0.78)";
+          context.lineWidth = Math.max(1.5, scale * 0.1);
+          context.setLineDash([scale * 0.28, scale * 0.18]);
+          context.stroke();
+          context.restore();
+        }
       }
 
       for (const trail of blindTest ? [] : trailRef.current) {
@@ -1818,25 +1931,22 @@ export default function EchoGame() {
             onPointerDown={() => canvasRef.current?.focus()}
           />
 
-          {gameState === "PLAYING" && showSpatialDebug && !blindNavigationTest && (
+          {developerMode && (
             <div className="spatial-audio-debug" aria-live="polite">
               <div className="spatial-debug-heading">
-                <span>Cardinal audio</span>
-                <strong>{audioPriority}</strong>
+                <span>Developer mode</span>
+                <strong>{gameState}</strong>
               </div>
               <dl>
                 <div><dt>Player cell</dt><dd>{playerCell.x}, {playerCell.y}</dd></div>
-                {(["NORTH", "SOUTH", "WEST", "EAST"] as const).map((direction) => (
-                  <div key={direction}>
-                    <dt>Wall {direction}</dt>
-                    <dd>{nearbyWalls[direction].near ? "YES" : "NO"}</dd>
-                  </div>
-                ))}
+                <div><dt>Exit cell</dt><dd>{EXIT.x}, {EXIT.y}</dd></div>
+                <div><dt>BFS path length</dt><dd>{shortestPathLength}</dd></div>
+                <div><dt>Next Echo direction</dt><dd>{echoNextDirection}</dd></div>
+                <div className="spatial-debug-wide"><dt>Nearby walls</dt><dd>{formatNearbyWalls(nearbyWalls)}</dd></div>
+                <div className="spatial-debug-wide"><dt>Current audio output</dt><dd>{audioOutput}</dd></div>
+                <div><dt>Echo cooldown</dt><dd>{cooldownLeft > 0 ? `${(cooldownLeft / 1_000).toFixed(1)}s` : "READY"}</dd></div>
+                <div><dt>Game state</dt><dd>{gameState}</dd></div>
                 <div><dt>Collision</dt><dd>{currentCollision}</dd></div>
-                <div><dt>Path length</dt><dd>{shortestPathLength}</dd></div>
-                <div><dt>Echo next</dt><dd>{echoNextDirection}</dd></div>
-                <div><dt>Priority</dt><dd>{audioPriority}</dd></div>
-                <div><dt>Output</dt><dd>{audioOutput}</dd></div>
               </dl>
             </div>
           )}
@@ -2327,61 +2437,93 @@ export default function EchoGame() {
         <button type="button" aria-label="Move south" onPointerDown={() => touchMove("south", true)} onPointerUp={() => touchMove("south", false)} onPointerCancel={() => touchMove("south", false)}>↓</button>
       </div>
 
-      <details className="developer-panel">
-        <summary>Developer</summary>
-        <label>
-          <input type="checkbox" checked={debug} onChange={(event) => setDebug(event.target.checked)} />
-          Debug visibility
-        </label>
-        <label>
-          <input
-            type="checkbox"
-            checked={showSpatialDebug}
-            onChange={(event) => setShowSpatialDebug(event.target.checked)}
-          />
-          Spatial audio debug HUD
-        </label>
-        <label>
-          <input
-            type="checkbox"
-            checked={blindNavigationTest}
-            onChange={(event) => handleBlindNavigationTest(event.target.checked)}
-          />
-          Blind Navigation Test
-        </label>
-        <p>Agent trigger: {debugTrigger}</p>
-        <div className="isolated-audio-tests">
-          <strong>Isolated cardinal tests</strong>
-          <p>One cue at a time. Headphones recommended.</p>
-          {(["WALL", "COLLISION", "ECHO"] as const).map((family) => (
-            <div className="audio-test-family" key={family}>
-              <span>{family === "COLLISION" ? "Collision" : family}</span>
-              <div className="audio-test-grid">
-                {(["NORTH", "SOUTH", "WEST", "EAST"] as const).map((direction) => (
-                  <button
-                    type="button"
-                    key={`${family}-${direction}`}
-                    disabled={gameState !== "PLAYING"}
-                    onClick={() => playIsolatedGameplayCue(family, direction)}
-                  >
-                    {family === "COLLISION" ? "Hit" : family === "ECHO" ? "Echo" : "Wall"}{" "}
-                    {direction}
-                  </button>
-                ))}
+      {developerMode && (
+        <aside className="developer-panel" aria-label="Developer debug controls">
+          <div className="developer-mode-heading">
+            <strong>Developer Mode</strong>
+            <button
+              type="button"
+              aria-pressed="true"
+              onClick={() => setDeveloperModeEnabled(false)}
+            >
+              ON
+            </button>
+          </div>
+          <label>
+            <input
+              type="checkbox"
+              checked={showCompleteMaze}
+              onChange={(event) => setShowCompleteMaze(event.target.checked)}
+            />
+            Show complete maze
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={showShortestPath}
+              onChange={(event) => setShowShortestPath(event.target.checked)}
+            />
+            Show shortest path
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={highlightExit}
+              onChange={(event) => setHighlightExit(event.target.checked)}
+            />
+            Highlight exit
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={blindNavigationTest}
+              onChange={(event) => handleBlindNavigationTest(event.target.checked)}
+            />
+            Blind Navigation Test
+          </label>
+          <button
+            className="developer-reset-button"
+            type="button"
+            disabled={gameState !== "PLAYING" && gameState !== "PAUSED"}
+            onClick={resetPlayerForDebug}
+          >
+            Reset Player
+          </button>
+          <p>Agent trigger: {debugTrigger}</p>
+          <div className="isolated-audio-tests">
+            <strong>Isolated cardinal tests</strong>
+            <p>One cue at a time. Headphones recommended.</p>
+            {(["WALL", "COLLISION", "ECHO"] as const).map((family) => (
+              <div className="audio-test-family" key={family}>
+                <span>{family === "COLLISION" ? "Collision" : family}</span>
+                <div className="audio-test-grid">
+                  {(["NORTH", "SOUTH", "WEST", "EAST"] as const).map((direction) => (
+                    <button
+                      type="button"
+                      key={`${family}-${direction}`}
+                      disabled={gameState !== "PLAYING"}
+                      onClick={() => playIsolatedGameplayCue(family, direction)}
+                    >
+                      {family === "COLLISION" ? "Hit" : family === "ECHO" ? "Echo" : "Wall"}{" "}
+                      {direction}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
-        <div className="developer-audio-readout">
-          <strong>Spatial audio</strong>
-          <p>Audio initialized: {audioInitialized ? "true" : "false"}</p>
-          <p>Headphones recommended</p>
-          <p>Listener: x {audioDebug.x.toFixed(2)} / z {audioDebug.z.toFixed(2)}</p>
-          <p>Player direction: {audioDebug.direction}</p>
-          <p>Listener facing: {audioDebug.facing}</p>
-          <p>Spatializer: {audioDebug.spatializer}</p>
-        </div>
-      </details>
+            ))}
+          </div>
+          <div className="developer-audio-readout">
+            <strong>Spatial audio</strong>
+            <p>Audio initialized: {audioInitialized ? "true" : "false"}</p>
+            <p>Headphones recommended</p>
+            <p>Listener: x {audioDebug.x.toFixed(2)} / z {audioDebug.z.toFixed(2)}</p>
+            <p>Player direction: {audioDebug.direction}</p>
+            <p>Listener facing: {audioDebug.facing}</p>
+            <p>Spatializer: {audioDebug.spatializer}</p>
+          </div>
+          <p className="developer-shortcut"><kbd>SHIFT</kbd> + <kbd>D</kbd> Toggle developer mode</p>
+        </aside>
+      )}
     </main>
   );
 }
