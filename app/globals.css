@@ -652,7 +652,9 @@ kbd {
 .stats-grid dd {
   margin: 8px 0 0;
   color: var(--cyan-bright);
-  font-size: 1.05rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: clamp(1.05rem, 2.3vw, 1.35rem);
+  font-variant-numeric: tabular-nums;
 }
 
 .hud {

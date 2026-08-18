@@ -62,6 +62,12 @@ const REVEAL_DURATION = 1_500;
 const AUDIO_FIRST_REVEAL_DURATION = 360;
 const WALL_ANALYSIS_INTERVAL = 110;
 const COLLISION_AUDIO_COOLDOWN = 320;
+const INITIAL_RUN_STATS = {
+  duration: 0,
+  echoes: 0,
+  collisions: 0,
+  distance: 0,
+};
 
 const INITIAL_NEARBY_WALLS = detectNearbyWalls(
   { x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 },
@@ -177,12 +183,7 @@ export default function EchoGame() {
     facing: "east" as Exclude<FacingDirection, "idle">,
     spatializer: "HRTF" as "HRTF" | "stereo" | "center",
   });
-  const [stats, setStats] = useState({
-    duration: 0,
-    echoes: 0,
-    distance: 0,
-    hints: 0,
-  });
+  const [stats, setStats] = useState(INITIAL_RUN_STATS);
 
   const transitionTo = useCallback((next: GameState) => {
     if (!canTransitionGameState(gameStateRef.current, next)) return;
@@ -621,9 +622,11 @@ export default function EchoGame() {
     lastTelemetryRef.current = now;
     lastAgentCheckRef.current = now;
     startedAtRef.current = now;
+    wonAtRef.current = 0;
     hasCompletedGameRef.current = false;
     pausedAtRef.current = 0;
     lastHintAtRef.current = now;
+    lastCollisionCueRef.current = -Infinity;
     previousBestDistanceRef.current = shortestPath(SPAWN).length - 1;
     hintCountRef.current = 0;
     unsuccessfulHintsRef.current = 0;
@@ -635,12 +638,14 @@ export default function EchoGame() {
     setNearbyWalls(INITIAL_NEARBY_WALLS);
     setPlayerCell(SPAWN);
     setCurrentCollision("NONE");
+    setStats(INITIAL_RUN_STATS);
     setShortestPathLength(Math.max(0, shortestPath(SPAWN).length - 1));
     setEchoNextDirection(
       createEchoBreadcrumb(shortestPath(SPAWN), isWall)[0] ?? "NONE",
     );
     setAudioPriority("NONE");
     setAudioOutput("NONE");
+    audioManagerRef.current?.setGameplayPriority("NONE");
     initializeAudio();
     audioManagerRef.current?.updateListenerFromPlayer(playerRef.current, "east");
     setAudioDebug({
@@ -758,8 +763,8 @@ export default function EchoGame() {
       setStats({
         duration: now - startedAtRef.current,
         echoes: telemetryRef.current.echoUses,
+        collisions: telemetryRef.current.wallCollisions,
         distance: telemetryRef.current.totalDistance,
-        hints: hintCountRef.current,
       });
       setGuideStatus("quiet");
       transitionTo("VICTORY");
@@ -1381,19 +1386,24 @@ export default function EchoGame() {
           )}
 
           {gameState === "VICTORY" && (
-            <div className="screen-overlay victory-screen" role="dialog" aria-modal="true">
+            <div
+              className="screen-overlay victory-screen"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="victory-title"
+            >
               <div className="victory-copy">
                 <p className="eyebrow">The passage opens</p>
-                <h2>You found the way out.</h2>
+                <h2 id="victory-title">You found the way out.</h2>
                 <p className="victory-lead">No score. Just the path you made through the dark.</p>
                 <dl className="stats-grid">
-                  <div><dt>Time exploring</dt><dd>{formatTime(stats.duration)}</dd></div>
+                  <div><dt>Time</dt><dd>{formatTime(stats.duration)}</dd></div>
                   <div><dt>Echoes used</dt><dd>{stats.echoes}</dd></div>
-                  <div><dt>Distance travelled</dt><dd>{Math.round(stats.distance)} steps</dd></div>
-                  <div><dt>Guide hints</dt><dd>{stats.hints}</dd></div>
+                  <div><dt>Wall collisions</dt><dd>{stats.collisions}</dd></div>
+                  <div><dt>Distance travelled</dt><dd>{Math.round(stats.distance)} m</dd></div>
                 </dl>
                 <button className="primary-button" type="button" onClick={restartGame}>
-                  Explore again <span aria-hidden="true">↻</span>
+                  PLAY AGAIN <span aria-hidden="true">↻</span>
                 </button>
               </div>
             </div>
