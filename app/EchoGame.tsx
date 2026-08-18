@@ -50,6 +50,11 @@ import {
 import { canTransitionGameState, type GameState } from "./game-state";
 import { GAMEPLAY_HELP, shouldOpenGameplayHelp } from "./gameplay-help";
 import {
+  shouldOpenRestartConfirmation,
+  shouldResumeAfterRestartCancel,
+  type RestartConfirmationOrigin,
+} from "./restart-confirmation";
+import {
   createRunStats,
   recordRunCellVisit,
   recordRunDirection,
@@ -59,7 +64,7 @@ import {
   type RunMovementDirection,
 } from "./run-stats";
 
-type PausePanel = "menu" | "audio-settings" | "help";
+type PausePanel = "menu" | "audio-settings" | "help" | "restart-confirm";
 type TutorialStep = 1 | 2 | 3 | 4;
 
 interface Pulse extends Point {
@@ -209,6 +214,8 @@ export default function EchoGame() {
   );
   const [audioSettingsLoaded, setAudioSettingsLoaded] = useState(false);
   const [pausePanel, setPausePanel] = useState<PausePanel>("menu");
+  const [restartConfirmationOrigin, setRestartConfirmationOrigin] =
+    useState<RestartConfirmationOrigin>("PLAYING");
   const [tutorialStep, setTutorialStep] = useState<TutorialStep>(1);
   const [tutorialPosition, setTutorialPosition] = useState(TUTORIAL_WALL_START_X);
   const [tutorialCollisionCount, setTutorialCollisionCount] = useState(0);
@@ -1093,6 +1100,21 @@ export default function EchoGame() {
     transitionTo("PLAYING");
   }, [confirmAudioFirstReady, initializeRun, transitionTo]);
 
+  const requestRestartConfirmation = useCallback(() => {
+    const state = gameStateRef.current;
+    if (state !== "PLAYING" && state !== "PAUSED") return;
+    setRestartConfirmationOrigin(state);
+    if (state === "PLAYING") pauseGame();
+    setPausePanel("restart-confirm");
+  }, [pauseGame]);
+
+  const cancelRestartConfirmation = useCallback(() => {
+    setPausePanel("menu");
+    if (shouldResumeAfterRestartCancel(restartConfirmationOrigin)) {
+      void resumeGame();
+    }
+  }, [restartConfirmationOrigin, resumeGame]);
+
   const returnToMainMenu = useCallback(() => {
     if (gameStateRef.current !== "PAUSED") return;
     pendingHintRef.current?.abort();
@@ -1174,8 +1196,23 @@ export default function EchoGame() {
       const key = event.key.toLowerCase();
       if (key === "escape" && !event.repeat) {
         if (gameStateRef.current === "PLAYING") pauseGame();
-        else if (gameStateRef.current === "PAUSED") resumeGame();
+        else if (gameStateRef.current === "PAUSED" && pausePanel === "restart-confirm") {
+          cancelRestartConfirmation();
+        } else if (gameStateRef.current === "PAUSED") resumeGame();
         event.preventDefault();
+        return;
+      }
+      if (
+        !target?.matches("input, select, textarea") &&
+        shouldOpenRestartConfirmation(
+          key,
+          gameStateRef.current,
+          event.repeat,
+          pausePanel === "restart-confirm",
+        )
+      ) {
+        event.preventDefault();
+        requestRestartConfirmation();
         return;
       }
       if (target?.matches("button, input, summary, select, textarea")) return;
@@ -1218,10 +1255,13 @@ export default function EchoGame() {
       window.removeEventListener("blur", handleBlur);
     };
   }, [
+    cancelRestartConfirmation,
     emitEcho,
     pauseGame,
+    pausePanel,
     playTutorialEcho,
     prepareTutorialNavigationAudio,
+    requestRestartConfirmation,
     resumeGame,
     showGameplayHelp,
   ]);
@@ -2045,7 +2085,9 @@ export default function EchoGame() {
                   ? "pause-title"
                   : pausePanel === "help"
                     ? "gameplay-help-title"
-                    : "audio-settings-title"
+                    : pausePanel === "restart-confirm"
+                      ? "restart-confirm-title"
+                      : "audio-settings-title"
               }
             >
               {pausePanel === "menu" ? (
@@ -2059,7 +2101,7 @@ export default function EchoGame() {
                     <button className="primary-button" type="button" onClick={resumeGame}>
                       RESUME <span aria-hidden="true">→</span>
                     </button>
-                    <button className="secondary-button" type="button" onClick={restartGame}>
+                    <button className="secondary-button" type="button" onClick={requestRestartConfirmation}>
                       RESTART
                     </button>
                     <button
@@ -2099,6 +2141,27 @@ export default function EchoGame() {
                     RESUME <span aria-hidden="true">→</span>
                   </button>
                   <p className="pause-shortcut"><kbd>ESC</kbd> Resume</p>
+                </div>
+              ) : pausePanel === "restart-confirm" ? (
+                <div className="restart-confirm-copy">
+                  <p className="eyebrow">Current run</p>
+                  <h2 id="restart-confirm-title">Restart run?</h2>
+                  <p className="restart-confirm-lead">
+                    Your current run progress will be reset.
+                  </p>
+                  <div className="restart-confirm-actions">
+                    <button className="primary-button" type="button" onClick={restartGame}>
+                      RESTART
+                    </button>
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      onClick={cancelRestartConfirmation}
+                    >
+                      CANCEL
+                    </button>
+                  </div>
+                  <p className="pause-shortcut"><kbd>ESC</kbd> Cancel</p>
                 </div>
               ) : (
                 <div className="audio-settings-copy">
@@ -2252,6 +2315,7 @@ export default function EchoGame() {
           <span><kbd>SPACE</kbd> Echo</span>
           <span><kbd>ESC</kbd> Pause</span>
           <span><kbd>H</kbd> Help</span>
+          <span><kbd>R</kbd> Restart</span>
         </div>
       </footer>
 

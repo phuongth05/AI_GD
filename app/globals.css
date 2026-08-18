@@ -1013,6 +1013,33 @@ kbd {
   margin-top: 26px;
 }
 
+.restart-confirm-copy {
+  width: min(480px, 100%);
+  text-align: center;
+}
+
+.restart-confirm-copy h2 {
+  margin: 8px 0 14px;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(2rem, 4vw, 3.3rem);
+  font-weight: 400;
+  letter-spacing: -0.025em;
+}
+
+.restart-confirm-lead {
+  margin: 0;
+  color: #91a7a9;
+  line-height: 1.6;
+}
+
+.restart-confirm-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 28px;
+}
+
 .audio-settings-copy {
   text-align: left;
 }
