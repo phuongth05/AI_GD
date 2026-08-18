@@ -46,6 +46,7 @@ import { canTransitionGameState, type GameState } from "./game-state";
 
 type AudioNavigationMode = "visual-audio" | "audio-first";
 type PausePanel = "menu" | "audio-settings";
+type TutorialStep = 1 | 2 | 3 | 4;
 
 interface Pulse extends Point {
   startedAt: number;
@@ -68,6 +69,9 @@ const REVEAL_DURATION = 1_500;
 const AUDIO_FIRST_REVEAL_DURATION = 360;
 const WALL_ANALYSIS_INTERVAL = 110;
 const COLLISION_AUDIO_COOLDOWN = 320;
+const TUTORIAL_CORRIDOR_Y = 1.5;
+const TUTORIAL_WALL_START_X = 4.45;
+const TUTORIAL_COLLISION_START_X = 5.3;
 const INITIAL_RUN_STATS = {
   duration: 0,
   echoes: 0,
@@ -154,6 +158,15 @@ export default function EchoGame() {
   const audioNavigationModeRef = useRef<AudioNavigationMode>("visual-audio");
   const blindNavigationRef = useRef(false);
   const audioManagerRef = useRef<AudioManager | null>(null);
+  const tutorialStepRef = useRef<TutorialStep>(1);
+  const tutorialPlayerRef = useRef<Point>({
+    x: TUTORIAL_WALL_START_X,
+    y: TUTORIAL_CORRIDOR_Y,
+  });
+  const tutorialWallSchedulerRef = useRef(new WallProximityScheduler());
+  const tutorialLastWallAnalysisRef = useRef(0);
+  const tutorialLastCollisionRef = useRef(-Infinity);
+  const tutorialLastUiUpdateRef = useRef(0);
 
   const [gameState, setGameState] = useState<GameState>("MENU");
   const [hint, setHint] = useState<AgentHint>({
@@ -176,6 +189,10 @@ export default function EchoGame() {
   );
   const [audioSettingsLoaded, setAudioSettingsLoaded] = useState(false);
   const [pausePanel, setPausePanel] = useState<PausePanel>("menu");
+  const [tutorialStep, setTutorialStep] = useState<TutorialStep>(1);
+  const [tutorialPosition, setTutorialPosition] = useState(TUTORIAL_WALL_START_X);
+  const [tutorialCollisionCount, setTutorialCollisionCount] = useState(0);
+  const [tutorialEchoPlayed, setTutorialEchoPlayed] = useState(false);
   const [audioNavigationMode, setAudioNavigationMode] =
     useState<AudioNavigationMode>("visual-audio");
   const [audioInitialized, setAudioInitialized] = useState(false);
@@ -319,7 +336,7 @@ export default function EchoGame() {
   }, []);
 
   const playWallProximityPlan = useCallback(
-    (cuePlan: WallProximityPlan, now: number) => {
+    (cuePlan: WallProximityPlan, now: number, activeState: GameState = "PLAYING") => {
       cancelGameplaySequence(false);
       if (mutedRef.current || !navigationAudioRef.current) {
         setAudioPriority("NONE");
@@ -334,7 +351,7 @@ export default function EchoGame() {
         const timer = window.setTimeout(() => {
           if (
             navigationSequenceRef.current !== sequence ||
-            gameStateRef.current !== "PLAYING" ||
+            gameStateRef.current !== activeState ||
             !navigationAudioRef.current
           ) {
             return;
@@ -361,7 +378,12 @@ export default function EchoGame() {
   );
 
   const playEchoRoute = useCallback(
-    (directions: CardinalDirection[], now: number, startDelayMs = 0) => {
+    (
+      directions: CardinalDirection[],
+      now: number,
+      startDelayMs = 0,
+      activeState: GameState = "PLAYING",
+    ) => {
       cancelGameplaySequence(false);
       if (mutedRef.current || !navigationAudioRef.current || directions.length === 0) {
         setAudioPriority("NONE");
@@ -382,7 +404,7 @@ export default function EchoGame() {
         const timer = window.setTimeout(() => {
           if (
             navigationSequenceRef.current !== sequence ||
-            gameStateRef.current !== "PLAYING" ||
+            gameStateRef.current !== activeState ||
             !navigationAudioRef.current
           ) {
             return;
@@ -408,8 +430,12 @@ export default function EchoGame() {
   );
 
   const playIsolatedGameplayCue = useCallback(
-    (family: GameplayCueFamily, direction: CardinalDirection) => {
-      if (gameStateRef.current !== "PLAYING") return;
+    (
+      family: GameplayCueFamily,
+      direction: CardinalDirection,
+      activeState: GameState = "PLAYING",
+    ) => {
+      if (gameStateRef.current !== activeState) return;
       mutedRef.current = false;
       setMuted(false);
       const manager = audioManagerRef.current;
@@ -441,6 +467,54 @@ export default function EchoGame() {
     },
     [cancelGameplaySequence, initializeAudio],
   );
+
+  const prepareTutorialNavigationAudio = useCallback(() => {
+    mutedRef.current = false;
+    navigationAudioRef.current = true;
+    setMuted(false);
+    setNavigationAudioEnabled(true);
+    const manager = audioManagerRef.current;
+    manager?.setEnabled(true);
+    manager?.setNavigationEnabled(true);
+    manager?.setMasterVolume(volumeRef.current);
+    return initializeAudio();
+  }, [initializeAudio]);
+
+  const setTutorialStage = useCallback(
+    (nextStep: TutorialStep) => {
+      cancelGameplaySequence();
+      keysRef.current.clear();
+      tutorialStepRef.current = nextStep;
+      setTutorialStep(nextStep);
+      tutorialWallSchedulerRef.current.reset();
+      tutorialLastWallAnalysisRef.current = performance.now();
+      tutorialLastCollisionRef.current = -Infinity;
+      const startX = nextStep === 3 ? TUTORIAL_COLLISION_START_X : TUTORIAL_WALL_START_X;
+      tutorialPlayerRef.current = { x: startX, y: TUTORIAL_CORRIDOR_Y };
+      setTutorialPosition(startX);
+      setTutorialCollisionCount(0);
+      if (nextStep === 4) setTutorialEchoPlayed(false);
+    },
+    [cancelGameplaySequence],
+  );
+
+  const playTutorialDirection = useCallback(
+    (direction: CardinalDirection) => {
+      if (gameStateRef.current !== "TUTORIAL" || tutorialStepRef.current !== 1) return;
+      if (!prepareTutorialNavigationAudio()) return;
+      playIsolatedGameplayCue("ECHO", direction, "TUTORIAL");
+    },
+    [playIsolatedGameplayCue, prepareTutorialNavigationAudio],
+  );
+
+  const playTutorialEcho = useCallback(() => {
+    if (gameStateRef.current !== "TUTORIAL" || tutorialStepRef.current !== 4) return;
+    if (!prepareTutorialNavigationAudio()) return;
+    const path = shortestPath(SPAWN);
+    const breadcrumb = createEchoBreadcrumb(path, isWall);
+    setTutorialEchoPlayed(true);
+    playEchoRoute(breadcrumb, performance.now(), 0, "TUTORIAL");
+  }, [playEchoRoute, prepareTutorialNavigationAudio]);
 
   const handleAudioToggle = useCallback(() => {
     setMuted((current) => {
@@ -543,24 +617,15 @@ export default function EchoGame() {
     return true;
   }, []);
 
-  const registerCollision = useCallback(
-    (
-      now: number,
-      attemptedX: number,
-      attemptedY: number,
-      direction: CardinalDirection,
-    ) => {
-      if (gameStateRef.current !== "PLAYING") return;
-      if (now - lastCollisionCueRef.current < COLLISION_AUDIO_COOLDOWN) return;
-      lastCollisionCueRef.current = now;
-      const telemetry = telemetryRef.current;
-      telemetry.wallCollisions += 1;
-      telemetry.collisionHistory.push({ x: attemptedX, y: attemptedY, time: now });
-      telemetry.collisionHistory = telemetry.collisionHistory.filter(
-        (collision) => now - collision.time < 30_000,
-      );
-      ripplesRef.current.push({ x: attemptedX, y: attemptedY, startedAt: now });
-      if (mutedRef.current || !navigationAudioRef.current) return;
+  const playCollisionFeedback = useCallback(
+    (now: number, direction: CardinalDirection, activeState: GameState = "PLAYING") => {
+      if (
+        gameStateRef.current !== activeState ||
+        mutedRef.current ||
+        !navigationAudioRef.current
+      ) {
+        return;
+      }
       cancelGameplaySequence(false);
       wallSuppressedUntilRef.current = Math.max(wallSuppressedUntilRef.current, now + 430);
       audioPriorityRef.current = { priority: "COLLISION", until: now + 150 };
@@ -579,6 +644,28 @@ export default function EchoGame() {
       navigationTimersRef.current.push(clearTimer);
     },
     [cancelGameplaySequence],
+  );
+
+  const registerCollision = useCallback(
+    (
+      now: number,
+      attemptedX: number,
+      attemptedY: number,
+      direction: CardinalDirection,
+    ) => {
+      if (gameStateRef.current !== "PLAYING") return;
+      if (now - lastCollisionCueRef.current < COLLISION_AUDIO_COOLDOWN) return;
+      lastCollisionCueRef.current = now;
+      const telemetry = telemetryRef.current;
+      telemetry.wallCollisions += 1;
+      telemetry.collisionHistory.push({ x: attemptedX, y: attemptedY, time: now });
+      telemetry.collisionHistory = telemetry.collisionHistory.filter(
+        (collision) => now - collision.time < 30_000,
+      );
+      ripplesRef.current.push({ x: attemptedX, y: attemptedY, startedAt: now });
+      playCollisionFeedback(now, direction);
+    },
+    [playCollisionFeedback],
   );
 
   const emitEcho = useCallback(
@@ -767,8 +854,9 @@ export default function EchoGame() {
 
   const showTutorial = useCallback(() => {
     if (gameStateRef.current !== "MENU") return;
+    setTutorialStage(1);
     transitionTo("TUTORIAL");
-  }, [transitionTo]);
+  }, [setTutorialStage, transitionTo]);
 
   const pauseGame = useCallback(() => {
     if (gameStateRef.current !== "PLAYING") return;
@@ -932,6 +1020,22 @@ export default function EchoGame() {
         return;
       }
       if (target?.matches("button, input, summary, select, textarea")) return;
+      if (gameStateRef.current === "TUTORIAL") {
+        if (key === " " && tutorialStepRef.current === 4 && !event.repeat) {
+          event.preventDefault();
+          playTutorialEcho();
+          return;
+        }
+        if (
+          (tutorialStepRef.current === 2 || tutorialStepRef.current === 3) &&
+          ["a", "d", "arrowleft", "arrowright"].includes(key)
+        ) {
+          event.preventDefault();
+          prepareTutorialNavigationAudio();
+          keysRef.current.add(key);
+        }
+        return;
+      }
       if (gameStateRef.current !== "PLAYING") return;
       if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(key)) {
         event.preventDefault();
@@ -949,7 +1053,7 @@ export default function EchoGame() {
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleBlur);
     };
-  }, [emitEcho, pauseGame, resumeGame]);
+  }, [emitEcho, pauseGame, playTutorialEcho, prepareTutorialNavigationAudio, resumeGame]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -976,6 +1080,55 @@ export default function EchoGame() {
         gameStateRef.current === "PAUSED" ? pausedAtRef.current : now;
       const delta = Math.min(0.035, Math.max(0, (now - lastFrameRef.current) / 1_000));
       lastFrameRef.current = now;
+
+      if (
+        gameStateRef.current === "TUTORIAL" &&
+        (tutorialStepRef.current === 2 || tutorialStepRef.current === 3)
+      ) {
+        const tutorialPlayer = tutorialPlayerRef.current;
+        let xInput = 0;
+        if (keysRef.current.has("a") || keysRef.current.has("arrowleft")) xInput -= 1;
+        if (keysRef.current.has("d") || keysRef.current.has("arrowright")) xInput += 1;
+        if (xInput !== 0) {
+          const moveX = xInput * MOVE_SPEED * delta;
+          if (canOccupy(tutorialPlayer.x + moveX, tutorialPlayer.y)) {
+            tutorialPlayer.x += moveX;
+          } else if (
+            tutorialStepRef.current === 3 &&
+            now - tutorialLastCollisionRef.current >= COLLISION_AUDIO_COOLDOWN
+          ) {
+            tutorialLastCollisionRef.current = now;
+            const direction: CardinalDirection = moveX < 0 ? "WEST" : "EAST";
+            playCollisionFeedback(now, direction, "TUTORIAL");
+            setTutorialCollisionCount((count) => count + 1);
+          }
+          audioManagerRef.current?.updateListenerFromPlayer(
+            tutorialPlayer,
+            xInput < 0 ? "west" : "east",
+          );
+        }
+
+        if (
+          tutorialStepRef.current === 2 &&
+          now - tutorialLastWallAnalysisRef.current >= WALL_ANALYSIS_INTERVAL
+        ) {
+          const walls = detectNearbyWalls(tutorialPlayer, isWall);
+          const wallPlan = tutorialWallSchedulerRef.current.next(now, walls, -Infinity);
+          const higherPriorityActive =
+            (audioPriorityRef.current.priority === "COLLISION" ||
+              audioPriorityRef.current.priority === "ECHO") &&
+            audioPriorityRef.current.until > now;
+          if (wallPlan && !higherPriorityActive) {
+            playWallProximityPlan(wallPlan, now, "TUTORIAL");
+          }
+          tutorialLastWallAnalysisRef.current = now;
+        }
+
+        if (now - tutorialLastUiUpdateRef.current >= 50) {
+          setTutorialPosition(tutorialPlayer.x);
+          tutorialLastUiUpdateRef.current = now;
+        }
+      }
 
       if (gameStateRef.current === "PLAYING") {
         let xInput = 0;
@@ -1305,6 +1458,7 @@ export default function EchoGame() {
   }, [
     canOccupy,
     completeGame,
+    playCollisionFeedback,
     playWallProximityPlan,
     registerCollision,
     requestHint,
@@ -1330,6 +1484,22 @@ export default function EchoGame() {
             : "arrowleft";
     if (pressed) keysRef.current.add(key);
     else keysRef.current.delete(key);
+  };
+
+  const tutorialMove = (direction: "left" | "right", pressed: boolean) => {
+    if (
+      gameStateRef.current !== "TUTORIAL" ||
+      (tutorialStepRef.current !== 2 && tutorialStepRef.current !== 3)
+    ) {
+      return;
+    }
+    const key = direction === "left" ? "arrowleft" : "arrowright";
+    if (pressed) {
+      prepareTutorialNavigationAudio();
+      keysRef.current.add(key);
+    } else {
+      keysRef.current.delete(key);
+    }
   };
 
   return (
@@ -1460,27 +1630,131 @@ export default function EchoGame() {
           )}
 
           {gameState === "TUTORIAL" && (
-            <div className="screen-overlay intro-screen">
-              <div className="intro-copy">
-                <p className="eyebrow">A short orientation</p>
-                <h2>Listen for the shape of the path.</h2>
-                <p>
-                  You can barely see the maze around you. Sound-like pulses briefly reveal
-                  nearby geometry.
-                </p>
-                <div className="control-list" aria-label="Game controls">
-                  <div><kbd>WASD</kbd><span>or arrow keys to move</span></div>
-                  <div><kbd>SPACE</kbd><span>emit an echo</span></div>
+            <div className="screen-overlay tutorial-screen" role="dialog" aria-modal="true">
+              <div className="tutorial-copy">
+                <div className="tutorial-heading">
+                  <div>
+                    <p className="eyebrow">Audio tutorial · Step {tutorialStep} of 4</p>
+                    <h2>
+                      {tutorialStep === 1
+                        ? "Listen for direction"
+                        : tutorialStep === 2
+                          ? "Nearby walls have a soft sound."
+                          : tutorialStep === 3
+                            ? "If you hit a wall, you will hear an impact."
+                            : "Echo tells you which way leads toward the exit."}
+                    </h2>
+                  </div>
+                  <div className="tutorial-progress" aria-label={`Tutorial step ${tutorialStep} of 4`}>
+                    {([1, 2, 3, 4] as const).map((step) => (
+                      <span key={step} className={step === tutorialStep ? "active" : ""} />
+                    ))}
+                  </div>
                 </div>
-                <p className="guide-note">
-                  Echo Guide offers occasional hints only when you appear to be lost.
-                </p>
-                <button className="primary-button" type="button" onClick={startGame}>
-                  Enter the maze <span aria-hidden="true">→</span>
-                </button>
+
+                {tutorialStep === 1 && (
+                  <div className="tutorial-step-content">
+                    <div className="direction-test-grid" aria-label="Direction sound tests">
+                      <button type="button" onClick={() => playTutorialDirection("WEST")}>Play Left</button>
+                      <button type="button" onClick={() => playTutorialDirection("EAST")}>Play Right</button>
+                      <button type="button" onClick={() => playTutorialDirection("NORTH")}>Play Up</button>
+                      <button type="button" onClick={() => playTutorialDirection("SOUTH")}>Play Down</button>
+                    </div>
+                    <dl className="direction-legend">
+                      <div><dt>LEFT</dt><dd>left ear</dd></div>
+                      <div><dt>RIGHT</dt><dd>right ear</dd></div>
+                      <div><dt>UP</dt><dd>high centered tone</dd></div>
+                      <div><dt>DOWN</dt><dd>low centered tone</dd></div>
+                    </dl>
+                  </div>
+                )}
+
+                {(tutorialStep === 2 || tutorialStep === 3) && (
+                  <div className="tutorial-step-content">
+                    <p className="tutorial-instruction">
+                      {tutorialStep === 2
+                        ? "Move right and notice how the real wall cue grows clearer nearby."
+                        : "Move right into the nearby wall and listen for the impact."}
+                    </p>
+                    <div className="tutorial-test-space" aria-label="Isolated wall practice area">
+                      <span className="tutorial-wall tutorial-wall-left" aria-hidden="true" />
+                      <span className="tutorial-wall tutorial-wall-right" aria-hidden="true" />
+                      <span
+                        className="tutorial-player-dot"
+                        style={{
+                          left: `${Math.max(5, Math.min(95, ((tutorialPosition - 1) / 5) * 100))}%`,
+                        }}
+                        aria-hidden="true"
+                      />
+                      {tutorialStep === 3 && tutorialCollisionCount > 0 && (
+                        <span
+                          className="tutorial-impact"
+                          key={tutorialCollisionCount}
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
+                    <div className="tutorial-move-controls" aria-label="Tutorial movement controls">
+                      <button
+                        type="button"
+                        onPointerDown={() => tutorialMove("left", true)}
+                        onPointerUp={() => tutorialMove("left", false)}
+                        onPointerCancel={() => tutorialMove("left", false)}
+                        onPointerLeave={() => tutorialMove("left", false)}
+                      >
+                        Hold Left
+                      </button>
+                      <span><kbd>A / D</kbd> or <kbd>← / →</kbd></span>
+                      <button
+                        type="button"
+                        onPointerDown={() => tutorialMove("right", true)}
+                        onPointerUp={() => tutorialMove("right", false)}
+                        onPointerCancel={() => tutorialMove("right", false)}
+                        onPointerLeave={() => tutorialMove("right", false)}
+                      >
+                        Hold Right
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {tutorialStep === 4 && (
+                  <div className="tutorial-step-content tutorial-echo-step">
+                    <p className="tutorial-instruction">Press <kbd>SPACE</kbd>.</p>
+                    <button className="tutorial-echo-button" type="button" onClick={playTutorialEcho}>
+                      <span aria-hidden="true">◉</span> Play Echo
+                    </button>
+                    <p className={tutorialEchoPlayed ? "echo-follow active" : "echo-follow"}>
+                      Follow the direction of the Echo.
+                    </p>
+                  </div>
+                )}
+
+                <div className="tutorial-actions">
+                  {tutorialStep < 4 ? (
+                    <button
+                      className="primary-button"
+                      type="button"
+                      onClick={() => setTutorialStage((tutorialStep + 1) as TutorialStep)}
+                    >
+                      CONTINUE <span aria-hidden="true">→</span>
+                    </button>
+                  ) : (
+                    <button
+                      className="primary-button"
+                      type="button"
+                      onClick={startGame}
+                      disabled={!tutorialEchoPlayed}
+                    >
+                      ENTER MAZE <span aria-hidden="true">→</span>
+                    </button>
+                  )}
+                  <button className="text-button" type="button" onClick={startGame}>
+                    SKIP TUTORIAL
+                  </button>
+                </div>
                 <p className="disclaimer">
-                  Echo Steps is an accessibility-inspired game mechanic. It is not intended
-                  to simulate the full experience of living with low vision.
+                  Echo Steps is an accessibility-inspired mechanic, not a simulation of low vision.
                 </p>
               </div>
             </div>

@@ -468,6 +468,247 @@ canvas:focus-visible {
     rgba(5, 8, 11, 0.9);
 }
 
+.tutorial-screen {
+  justify-items: start;
+  align-items: start;
+  overflow: auto;
+  padding-block: clamp(24px, 3.5vw, 42px);
+  background:
+    radial-gradient(circle at 78% 42%, rgba(82, 169, 178, 0.07), transparent 34%),
+    rgba(5, 8, 11, 0.94);
+}
+
+.tutorial-copy {
+  width: min(720px, 100%);
+}
+
+.tutorial-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 28px;
+}
+
+.tutorial-heading h2 {
+  margin: 8px 0 0;
+  max-width: 600px;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(2rem, 4vw, 3.45rem);
+  font-weight: 400;
+  line-height: 1.06;
+  letter-spacing: -0.032em;
+}
+
+.tutorial-progress {
+  display: flex;
+  gap: 7px;
+  padding-top: 9px;
+}
+
+.tutorial-progress span {
+  width: 18px;
+  height: 2px;
+  background: rgba(150, 238, 244, 0.18);
+}
+
+.tutorial-progress span.active {
+  background: var(--cyan);
+  box-shadow: 0 0 8px rgba(150, 238, 244, 0.42);
+}
+
+.tutorial-step-content {
+  width: min(620px, 100%);
+  min-height: 218px;
+  margin-top: 28px;
+}
+
+.direction-test-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.direction-test-grid button,
+.tutorial-move-controls button,
+.tutorial-echo-button {
+  min-height: 44px;
+  border: 1px solid rgba(150, 238, 244, 0.24);
+  background: rgba(150, 238, 244, 0.045);
+  color: #cbe6e8;
+  cursor: pointer;
+  font-size: 0.76rem;
+  letter-spacing: 0.035em;
+}
+
+.direction-test-grid button:hover,
+.tutorial-move-controls button:hover,
+.tutorial-echo-button:hover {
+  border-color: rgba(174, 244, 249, 0.62);
+  background: rgba(148, 235, 242, 0.11);
+  color: var(--cyan-bright);
+}
+
+.direction-legend {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 16px 0 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.direction-legend div {
+  min-width: 0;
+  padding: 13px 10px;
+}
+
+.direction-legend div + div {
+  border-left: 1px solid var(--line);
+}
+
+.direction-legend dt {
+  color: var(--cyan);
+  font-size: 0.65rem;
+  font-weight: 680;
+  letter-spacing: 0.12em;
+}
+
+.direction-legend dd {
+  margin: 6px 0 0;
+  color: #849a9d;
+  font-size: 0.7rem;
+  line-height: 1.35;
+}
+
+.tutorial-instruction {
+  margin: 0 0 17px;
+  color: #a4b8ba;
+  font-size: 0.86rem;
+  line-height: 1.55;
+}
+
+.tutorial-test-space {
+  height: 92px;
+  position: relative;
+  overflow: hidden;
+  border-top: 1px solid rgba(150, 238, 244, 0.15);
+  border-bottom: 1px solid rgba(150, 238, 244, 0.15);
+  background: rgba(4, 8, 11, 0.72);
+}
+
+.tutorial-test-space::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  background: rgba(150, 238, 244, 0.07);
+}
+
+.tutorial-wall {
+  width: 12px;
+  position: absolute;
+  z-index: 2;
+  top: 14px;
+  bottom: 14px;
+  background: rgba(108, 207, 216, 0.34);
+  box-shadow: 0 0 18px rgba(91, 197, 207, 0.14);
+}
+
+.tutorial-wall-left {
+  left: 0;
+}
+
+.tutorial-wall-right {
+  right: 0;
+}
+
+.tutorial-player-dot {
+  width: 14px;
+  height: 14px;
+  position: absolute;
+  z-index: 3;
+  top: 50%;
+  border-radius: 50%;
+  background: #ecffff;
+  box-shadow: 0 0 14px rgba(149, 244, 251, 0.75);
+  transform: translate(-50%, -50%);
+  transition: left 50ms linear;
+}
+
+.tutorial-impact {
+  width: 34px;
+  height: 34px;
+  position: absolute;
+  z-index: 4;
+  right: 2px;
+  top: 50%;
+  border: 1px solid rgba(255, 214, 155, 0.62);
+  border-radius: 50%;
+  transform: translateY(-50%);
+  animation: tutorial-impact 360ms ease-out both;
+}
+
+.tutorial-move-controls {
+  display: grid;
+  grid-template-columns: 120px 1fr 120px;
+  align-items: center;
+  gap: 12px;
+  margin-top: 13px;
+  text-align: center;
+}
+
+.tutorial-move-controls span {
+  color: #718689;
+  font-size: 0.68rem;
+}
+
+.tutorial-echo-step {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+}
+
+.tutorial-echo-button {
+  min-width: 180px;
+  font-weight: 650;
+}
+
+.tutorial-echo-button span {
+  margin-right: 12px;
+  color: var(--cyan);
+}
+
+.echo-follow {
+  margin: 22px 0 0;
+  color: #61777a;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 1.15rem;
+  opacity: 0.5;
+  transition: color 220ms ease, opacity 220ms ease;
+}
+
+.echo-follow.active {
+  color: #d8eeee;
+  opacity: 1;
+}
+
+.tutorial-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.tutorial-actions .primary-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.42;
+}
+
+@keyframes tutorial-impact {
+  from { opacity: 0.8; transform: translateY(-50%) scale(0.35); }
+  to { opacity: 0; transform: translateY(-50%) scale(1.35); }
+}
+
 .intro-copy,
 .victory-copy {
   width: min(620px, 100%);
@@ -1141,6 +1382,47 @@ kbd {
   .intro-copy h2,
   .victory-copy h2 {
     font-size: clamp(2rem, 10vw, 3rem);
+  }
+
+  .tutorial-heading {
+    display: grid;
+    gap: 12px;
+  }
+
+  .tutorial-heading h2 {
+    font-size: clamp(1.8rem, 9vw, 2.7rem);
+  }
+
+  .tutorial-step-content {
+    min-height: 0;
+    margin-top: 22px;
+  }
+
+  .direction-test-grid,
+  .direction-legend {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .direction-legend div:nth-child(3) {
+    border-left: 0;
+  }
+
+  .direction-legend div:nth-child(n + 3) {
+    border-top: 1px solid var(--line);
+  }
+
+  .tutorial-move-controls {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .tutorial-move-controls span {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .tutorial-actions {
+    margin-top: 24px;
+    flex-wrap: wrap;
   }
 
   .control-list {
