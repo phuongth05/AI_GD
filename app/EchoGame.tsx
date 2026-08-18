@@ -51,6 +51,16 @@ import { canTransitionGameState, type GameState } from "./game-state";
 import { GAMEPLAY_HELP, shouldOpenGameplayHelp } from "./gameplay-help";
 import { formatNearbyWalls, shouldToggleDeveloperMode } from "./developer-mode";
 import {
+  canEmitEcho,
+  canOccupyCircle,
+  isGameplayKey,
+  movementInputFromKeys,
+  resolvePlayerMovement,
+  shouldRegisterCollision,
+  shouldSuppressGameplayKey,
+  shouldTriggerEchoKey,
+} from "./gameplay-robustness";
+import {
   shouldOpenRestartConfirmation,
   shouldResumeAfterRestartCancel,
   type RestartConfirmationOrigin,
@@ -140,6 +150,7 @@ export default function EchoGame() {
   const gameStateRef = useRef<GameState>("MENU");
   const playerRef = useRef<Point>({ x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 });
   const keysRef = useRef(new Set<string>());
+  const echoKeyHeldRef = useRef(false);
   const pulsesRef = useRef<Pulse[]>([]);
   const ripplesRef = useRef<Ripple[]>([]);
   const trailRef = useRef<TrailPoint[]>([]);
@@ -385,12 +396,20 @@ export default function EchoGame() {
     for (const timer of navigationTimersRef.current) window.clearTimeout(timer);
     navigationTimersRef.current = [];
     audioManagerRef.current?.cancelGameplayCues();
+    audioPriorityRef.current = { priority: "NONE", until: -Infinity };
+    audioManagerRef.current?.setGameplayPriority("NONE");
     if (clearHud) {
       audioManagerRef.current?.stopExitProximity();
-      audioPriorityRef.current = { priority: "NONE", until: -Infinity };
       setAudioPriority("NONE");
       setAudioOutput("NONE");
     }
+  }, []);
+
+  const clearTransientVisuals = useCallback(() => {
+    pulsesRef.current = [];
+    ripplesRef.current = [];
+    trailRef.current = [];
+    revealsRef.current.clear();
   }, []);
 
   const playWallProximityPlan = useCallback(
@@ -718,23 +737,11 @@ export default function EchoGame() {
     });
   }, [initializeAudio]);
 
-  const canOccupy = useCallback((x: number, y: number): boolean => {
-    const minX = Math.floor(x - PLAYER_RADIUS);
-    const maxX = Math.floor(x + PLAYER_RADIUS);
-    const minY = Math.floor(y - PLAYER_RADIUS);
-    const maxY = Math.floor(y + PLAYER_RADIUS);
-    for (let cellY = minY; cellY <= maxY; cellY += 1) {
-      for (let cellX = minX; cellX <= maxX; cellX += 1) {
-        if (!isWall(cellX, cellY)) continue;
-        const closestX = Math.max(cellX, Math.min(x, cellX + 1));
-        const closestY = Math.max(cellY, Math.min(y, cellY + 1));
-        const dx = x - closestX;
-        const dy = y - closestY;
-        if (dx * dx + dy * dy < PLAYER_RADIUS * PLAYER_RADIUS) return false;
-      }
-    }
-    return true;
-  }, []);
+  const canOccupy = useCallback(
+    (x: number, y: number): boolean =>
+      canOccupyCircle(x, y, PLAYER_RADIUS, isWall),
+    [],
+  );
 
   const playCollisionFeedback = useCallback(
     (now: number, direction: CardinalDirection, activeState: GameState = "PLAYING") => {
@@ -773,7 +780,15 @@ export default function EchoGame() {
       direction: CardinalDirection,
     ) => {
       if (gameStateRef.current !== "PLAYING") return;
-      if (now - lastCollisionCueRef.current < COLLISION_AUDIO_COOLDOWN) return;
+      if (
+        !shouldRegisterCollision(
+          now,
+          lastCollisionCueRef.current,
+          COLLISION_AUDIO_COOLDOWN,
+        )
+      ) {
+        return;
+      }
       lastCollisionCueRef.current = now;
       const telemetry = telemetryRef.current;
       telemetry.wallCollisions += 1;
@@ -790,7 +805,7 @@ export default function EchoGame() {
 
   const emitEcho = useCallback(
     (now = performance.now()) => {
-      if (gameStateRef.current !== "PLAYING" || now - lastEchoRef.current < ECHO_COOLDOWN) {
+      if (!canEmitEcho(gameStateRef.current, now, lastEchoRef.current, ECHO_COOLDOWN)) {
         return;
       }
       lastEchoRef.current = now;
@@ -914,10 +929,8 @@ export default function EchoGame() {
     pendingHintRef.current = null;
     playerRef.current = { x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 };
     keysRef.current.clear();
-    pulsesRef.current = [];
-    ripplesRef.current = [];
-    trailRef.current = [];
-    revealsRef.current.clear();
+    echoKeyHeldRef.current = false;
+    clearTransientVisuals();
     lastEchoRef.current = -Infinity;
     lastFrameRef.current = now;
     lastTrailRef.current = now;
@@ -971,7 +984,7 @@ export default function EchoGame() {
     });
     startAmbient();
     window.setTimeout(() => canvasRef.current?.focus(), 0);
-  }, [cancelGameplaySequence, initializeAudio, startAmbient]);
+  }, [cancelGameplaySequence, clearTransientVisuals, initializeAudio, startAmbient]);
 
   const confirmAudioFirstReady = useCallback(async () => {
     const unavailable = isAudioFirstNavigationUnavailable({
@@ -1014,6 +1027,7 @@ export default function EchoGame() {
     );
     setPausePanel("menu");
     keysRef.current.clear();
+    echoKeyHeldRef.current = false;
     pendingHintRef.current?.abort();
     pendingHintRef.current = null;
     cancelGameplaySequence();
@@ -1133,13 +1147,11 @@ export default function EchoGame() {
     const walls = detectNearbyWalls(spawnPosition, isWall);
 
     keysRef.current.clear();
+    echoKeyHeldRef.current = false;
     cancelGameplaySequence();
+    clearTransientVisuals();
     wallSchedulerRef.current.reset();
     playerRef.current = spawnPosition;
-    pulsesRef.current = [];
-    ripplesRef.current = [];
-    trailRef.current = [];
-    revealsRef.current.clear();
     nearbyWallsRef.current = walls;
     lastWallAnalysisRef.current = now;
     lastFrameRef.current = now;
@@ -1164,7 +1176,7 @@ export default function EchoGame() {
     if (gameStateRef.current === "PLAYING") {
       window.setTimeout(() => canvasRef.current?.focus(), 0);
     }
-  }, [cancelGameplaySequence]);
+  }, [cancelGameplaySequence, clearTransientVisuals]);
 
   const requestRestartConfirmation = useCallback(() => {
     const state = gameStateRef.current;
@@ -1186,7 +1198,9 @@ export default function EchoGame() {
     pendingHintRef.current?.abort();
     pendingHintRef.current = null;
     keysRef.current.clear();
+    echoKeyHeldRef.current = false;
     cancelGameplaySequence();
+    clearTransientVisuals();
     wallSchedulerRef.current.reset();
     stopAmbient();
     pausedAtRef.current = 0;
@@ -1194,7 +1208,7 @@ export default function EchoGame() {
     setGuideStatus("quiet");
     setPausePanel("menu");
     transitionTo("MENU");
-  }, [cancelGameplaySequence, stopAmbient, transitionTo]);
+  }, [cancelGameplaySequence, clearTransientVisuals, stopAmbient, transitionTo]);
 
   const completeGame = useCallback(
     (now: number) => {
@@ -1204,7 +1218,9 @@ export default function EchoGame() {
       pendingHintRef.current?.abort();
       pendingHintRef.current = null;
       keysRef.current.clear();
+      echoKeyHeldRef.current = false;
       cancelGameplaySequence();
+      clearTransientVisuals();
       wallSchedulerRef.current.reset();
       stopAmbient();
       setCurrentCollision("NONE");
@@ -1223,7 +1239,7 @@ export default function EchoGame() {
       setGuideStatus("quiet");
       transitionTo("VICTORY");
     },
-    [cancelGameplaySequence, stopAmbient, tone, transitionTo],
+    [cancelGameplaySequence, clearTransientVisuals, stopAmbient, tone, transitionTo],
   );
 
   useEffect(() => {
@@ -1268,12 +1284,17 @@ export default function EchoGame() {
     const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const key = event.key.toLowerCase();
+      const isUiControl = Boolean(
+        target?.closest(
+          'button, input, summary, select, textarea, a[href], [contenteditable="true"]',
+        ),
+      );
       if (
         shouldToggleDeveloperMode(
           event.key,
           event.shiftKey,
           event.repeat,
-          Boolean(target?.matches("input, select, textarea")),
+          isUiControl,
         )
       ) {
         event.preventDefault();
@@ -1289,7 +1310,7 @@ export default function EchoGame() {
         return;
       }
       if (
-        !target?.matches("input, select, textarea") &&
+        !isUiControl &&
         shouldOpenRestartConfirmation(
           key,
           gameStateRef.current,
@@ -1301,11 +1322,16 @@ export default function EchoGame() {
         requestRestartConfirmation();
         return;
       }
-      if (target?.matches("button, input, summary, select, textarea")) return;
+      if (isUiControl) return;
+      if (shouldSuppressGameplayKey(gameStateRef.current, key, false)) {
+        event.preventDefault();
+      }
       if (gameStateRef.current === "TUTORIAL") {
-        if (key === " " && tutorialStepRef.current === 4 && !event.repeat) {
-          event.preventDefault();
-          playTutorialEcho();
+        if (key === " " && tutorialStepRef.current === 4) {
+          if (shouldTriggerEchoKey(event.repeat, echoKeyHeldRef.current)) {
+            echoKeyHeldRef.current = true;
+            playTutorialEcho();
+          }
           return;
         }
         if (
@@ -1318,20 +1344,33 @@ export default function EchoGame() {
         }
         return;
       }
+      if (gameStateRef.current === "PAUSED") {
+        return;
+      }
       if (gameStateRef.current !== "PLAYING") return;
       if (shouldOpenGameplayHelp(key, true, event.repeat)) {
         event.preventDefault();
         showGameplayHelp();
         return;
       }
-      if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(key)) {
-        event.preventDefault();
+      if (key === " ") {
+        if (shouldTriggerEchoKey(event.repeat, echoKeyHeldRef.current)) {
+          echoKeyHeldRef.current = true;
+          emitEcho();
+        }
+        return;
       }
-      if (key === " " && !event.repeat) emitEcho();
-      else keysRef.current.add(key);
+      if (isGameplayKey(key)) keysRef.current.add(key);
     };
-    const handleKeyUp = (event: KeyboardEvent) => keysRef.current.delete(event.key.toLowerCase());
-    const handleBlur = () => keysRef.current.clear();
+    const handleKeyUp = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      keysRef.current.delete(key);
+      if (key === " ") echoKeyHeldRef.current = false;
+    };
+    const handleBlur = () => {
+      keysRef.current.clear();
+      echoKeyHeldRef.current = false;
+    };
     window.addEventListener("keydown", handleKeyDown, { passive: false });
     window.addEventListener("keyup", handleKeyUp);
     window.addEventListener("blur", handleBlur);
@@ -1430,37 +1469,37 @@ export default function EchoGame() {
       }
 
       if (gameStateRef.current === "PLAYING") {
-        let xInput = 0;
-        let yInput = 0;
-        if (keysRef.current.has("a") || keysRef.current.has("arrowleft")) xInput -= 1;
-        if (keysRef.current.has("d") || keysRef.current.has("arrowright")) xInput += 1;
-        if (keysRef.current.has("w") || keysRef.current.has("arrowup")) yInput -= 1;
-        if (keysRef.current.has("s") || keysRef.current.has("arrowdown")) yInput += 1;
-        const magnitude = Math.hypot(xInput, yInput);
+        const movementInput = movementInputFromKeys(keysRef.current);
+        const magnitude = Math.hypot(movementInput.x, movementInput.y);
         const player = playerRef.current;
         const oldX = player.x;
         const oldY = player.y;
         let travelled = 0;
         if (magnitude > 0) {
-          xInput /= magnitude;
-          yInput /= magnitude;
+          const resolution = resolvePlayerMovement(
+            player,
+            movementInput,
+            MOVE_SPEED * delta,
+            canOccupy,
+          );
+          const { x: xInput, y: yInput } = resolution.normalizedInput;
           const moveX = xInput * MOVE_SPEED * delta;
           const moveY = yInput * MOVE_SPEED * delta;
-          if (canOccupy(player.x + moveX, player.y)) player.x += moveX;
-          else if (moveX !== 0) {
+          player.x = resolution.position.x;
+          player.y = resolution.position.y;
+          if (resolution.blockedX) {
             registerCollision(
               now,
-              player.x + Math.sign(moveX) * 0.28,
-              player.y,
+              oldX + Math.sign(moveX) * 0.28,
+              oldY,
               moveX < 0 ? "WEST" : "EAST",
             );
           }
-          if (canOccupy(player.x, player.y + moveY)) player.y += moveY;
-          else if (moveY !== 0) {
+          if (resolution.blockedY) {
             registerCollision(
               now,
               player.x,
-              player.y + Math.sign(moveY) * 0.28,
+              oldY + Math.sign(moveY) * 0.28,
               moveY < 0 ? "NORTH" : "SOUTH",
             );
           }
@@ -2407,7 +2446,13 @@ export default function EchoGame() {
           type="button"
           className="echo-button"
           disabled={gameState !== "PLAYING" || cooldownLeft > 0}
-          onClick={() => emitEcho()}
+          onKeyDown={(event) => {
+            if (event.key === " " && event.repeat) event.preventDefault();
+          }}
+          onClick={() => {
+            emitEcho();
+            window.setTimeout(() => canvasRef.current?.focus(), 0);
+          }}
         >
           Echo <kbd>Space</kbd>
         </button>

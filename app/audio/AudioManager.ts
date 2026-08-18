@@ -109,6 +109,7 @@ interface ToneSource {
   envelope: GainNode;
   startAt: number;
   stopAt: number;
+  nodes: AudioNode[];
 }
 
 interface LegacyAudioListener extends AudioListener {
@@ -165,7 +166,7 @@ export class AudioManager {
   private context: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private navigationGain: GainNode | null = null;
-  private navigationVoices = new Set<ToneSource>();
+  private activeVoices = new Set<ToneSource>();
   private exitProximity: ExitProximityVoice | null = null;
   private ambient: { oscillator: OscillatorNode; gain: GainNode } | null = null;
   private enabled = true;
@@ -212,6 +213,9 @@ export class AudioManager {
         this.context = null;
         this.masterGain = null;
         this.navigationGain = null;
+        this.activeVoices.clear();
+        this.exitProximity = null;
+        this.ambient = null;
       } else {
         if (this.context.state === "suspended") {
           void this.context
@@ -375,7 +379,7 @@ export class AudioManager {
     );
     envelope.gain.exponentialRampToValueAtTime(0.0001, stopAt);
     oscillator.connect(envelope);
-    return { oscillator, envelope, startAt, stopAt };
+    return { oscillator, envelope, startAt, stopAt, nodes: [oscillator, envelope] };
   }
 
   playTone(options: ToneSourceOptions): boolean {
@@ -412,6 +416,7 @@ export class AudioManager {
         } else {
           panner.setPosition?.(position.x, position.y ?? 0, position.z);
         }
+        source.nodes.push(panner);
         source.envelope.connect(panner).connect(this.masterGain);
         connected = true;
       } catch {
@@ -422,6 +427,7 @@ export class AudioManager {
     if (!connected && typeof this.context.createStereoPanner === "function") {
       const panner = this.context.createStereoPanner();
       const distanceGain = this.createDistanceGain(options, source.startAt);
+      source.nodes.push(distanceGain, panner);
       const forward = this.listenerForward;
       const right = { x: -forward.z, z: forward.x };
       const offsetX = position.x - this.listenerPosition.x;
@@ -441,6 +447,7 @@ export class AudioManager {
 
     if (!connected) {
       const distanceGain = this.createDistanceGain(options, source.startAt);
+      source.nodes.push(distanceGain);
       source.envelope.connect(distanceGain).connect(this.masterGain);
     }
 
@@ -465,18 +472,13 @@ export class AudioManager {
     let output: AudioNode = source.envelope;
     if (typeof this.context.createStereoPanner === "function") {
       const stereo = this.context.createStereoPanner();
+      source.nodes.push(stereo);
       stereo.pan.setValueAtTime(acoustics.pan, source.startAt);
       output.connect(stereo);
       output = stereo;
     }
 
     output.connect(this.navigationGain);
-    this.navigationVoices.add(source);
-    source.oscillator.addEventListener(
-      "ended",
-      () => this.navigationVoices.delete(source),
-      { once: true },
-    );
     this.startToneSource(source);
     return true;
   }
@@ -484,7 +486,7 @@ export class AudioManager {
   cancelGameplayCues(fadeSeconds = 0.022): void {
     if (!this.context) return;
     const at = this.context.currentTime;
-    for (const voice of this.navigationVoices) {
+    for (const voice of this.activeVoices) {
       voice.envelope.gain.cancelScheduledValues(at);
       voice.envelope.gain.setTargetAtTime(0.0001, at, fadeSeconds);
       try {
@@ -493,7 +495,7 @@ export class AudioManager {
         // The voice may already have ended between frames.
       }
     }
-    this.navigationVoices.clear();
+    this.activeVoices.clear();
   }
 
   updateExitProximity(distanceCells: number): void {
@@ -563,6 +565,27 @@ export class AudioManager {
     voice.mixGain.gain.setTargetAtTime(0, at, fadeSeconds);
     voice.pulseDepth.gain.setTargetAtTime(0, at, fadeSeconds);
     const stopAt = at + fadeSeconds * 4;
+    voice.primary.addEventListener(
+      "ended",
+      () => {
+        for (const node of [
+          voice.primary,
+          voice.harmonic,
+          voice.pulse,
+          voice.primaryGain,
+          voice.harmonicGain,
+          voice.pulseDepth,
+          voice.mixGain,
+        ]) {
+          try {
+            node.disconnect();
+          } catch {
+            // The node may already be disconnected during context teardown.
+          }
+        }
+      },
+      { once: true },
+    );
     for (const oscillator of [voice.primary, voice.harmonic, voice.pulse]) {
       try {
         oscillator.stop(stopAt);
@@ -649,8 +672,15 @@ export class AudioManager {
 
   stopAmbient(): void {
     if (!this.ambient) return;
-    this.ambient.oscillator.stop();
+    const ambient = this.ambient;
     this.ambient = null;
+    try {
+      ambient.oscillator.stop();
+    } catch {
+      // The oscillator may already have stopped during a concurrent mute.
+    }
+    ambient.oscillator.disconnect();
+    ambient.gain.disconnect();
   }
 
   dispose(): void {
@@ -684,6 +714,21 @@ export class AudioManager {
   }
 
   private startToneSource(source: ToneSource): void {
+    this.activeVoices.add(source);
+    source.oscillator.addEventListener(
+      "ended",
+      () => {
+        this.activeVoices.delete(source);
+        for (const node of source.nodes) {
+          try {
+            node.disconnect();
+          } catch {
+            // Disconnect is best-effort when the AudioContext is closing.
+          }
+        }
+      },
+      { once: true },
+    );
     source.oscillator.start(source.startAt);
     source.oscillator.stop(source.stopAt + 0.025);
   }

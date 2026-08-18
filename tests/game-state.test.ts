@@ -3,7 +3,15 @@ import test from "node:test";
 import { canTransitionGameState, type GameState } from "../app/game-state.ts";
 
 test("supports the complete basic game loop", () => {
-  const route: GameState[] = ["MENU", "PLAYING", "VICTORY", "PLAYING"];
+  const route: GameState[] = [
+    "MENU",
+    "TUTORIAL",
+    "PLAYING",
+    "PAUSED",
+    "PLAYING",
+    "VICTORY",
+    "PLAYING",
+  ];
   for (let index = 1; index < route.length; index += 1) {
     assert.equal(canTransitionGameState(route[index - 1], route[index]), true);
   }
