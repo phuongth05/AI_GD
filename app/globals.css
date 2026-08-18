@@ -226,6 +226,30 @@ canvas:focus-visible {
   box-shadow: inset 0 0 110px rgba(0, 0, 0, 0.32);
 }
 
+.structure-debug-overlay {
+  position: absolute;
+  z-index: 3;
+  left: 13px;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid rgba(150, 238, 244, 0.12);
+  background: rgba(4, 8, 11, 0.82);
+  color: #70888b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.61rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+
+.structure-debug-overlay strong {
+  color: #b9e8ea;
+  font-weight: 620;
+}
+
 .guide-panel {
   min-width: 0;
   padding: clamp(24px, 3vw, 38px) clamp(21px, 2.4vw, 31px) 24px;

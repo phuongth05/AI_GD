@@ -10,6 +10,12 @@ import {
   type ObstacleProbeDirection,
 } from "./audio/DirectionalObstacleProbe";
 import {
+  createEnvironmentalAudioPattern,
+  detectEnvironmentalStructure,
+  environmentalStructureLabel,
+  type EnvironmentalStructureContext,
+} from "./audio/EnvironmentalStructure";
+import {
   COLS,
   EXIT,
   MAZE,
@@ -52,6 +58,14 @@ const MOVE_SPEED = 2.85;
 const REVEAL_DURATION = 1_500;
 const OBSTACLE_PROBE_INTERVAL = 620;
 const OBSTACLE_PROBE_RANGE = 4.5;
+const STRUCTURE_CUE_INTERVAL = 1_850;
+const STRUCTURE_DETECT_INTERVAL = 160;
+
+const INITIAL_STRUCTURE = detectEnvironmentalStructure(
+  { x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 },
+  "east",
+  isWall,
+);
 
 function createTelemetry(now: number): Telemetry {
   const initialPath = shortestPath(SPAWN).length - 1;
@@ -99,6 +113,9 @@ export default function EchoGame() {
   const previousObstacleProbesRef = useRef<ObstacleProbe[]>([]);
   const previousObstacleDirectionsRef = useRef<ObstacleProbeDirection[]>([]);
   const previousProbeFacingRef = useRef<Exclude<FacingDirection, "idle">>("east");
+  const structureContextRef = useRef<EnvironmentalStructureContext>(INITIAL_STRUCTURE);
+  const lastStructureDetectionRef = useRef(0);
+  const lastStructureCueRef = useRef(-Infinity);
   const lastTelemetryRef = useRef(0);
   const lastAgentCheckRef = useRef(0);
   const lastHintAtRef = useRef(0);
@@ -131,6 +148,9 @@ export default function EchoGame() {
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(0.45);
   const [audioInitialized, setAudioInitialized] = useState(false);
+  const [detectedStructure, setDetectedStructure] = useState(
+    INITIAL_STRUCTURE.structure,
+  );
   const [audioDebug, setAudioDebug] = useState({
     x: SPAWN.x + 0.5,
     z: SPAWN.y + 0.5,
@@ -383,6 +403,9 @@ export default function EchoGame() {
     previousObstacleProbesRef.current = [];
     previousObstacleDirectionsRef.current = [];
     previousProbeFacingRef.current = "east";
+    structureContextRef.current = INITIAL_STRUCTURE;
+    lastStructureDetectionRef.current = now;
+    lastStructureCueRef.current = -Infinity;
     lastTelemetryRef.current = now;
     lastAgentCheckRef.current = now;
     startedAtRef.current = now;
@@ -395,6 +418,7 @@ export default function EchoGame() {
     setGuideStatus("quiet");
     setDebugTrigger("No trigger yet");
     setCooldownLeft(0);
+    setDetectedStructure(INITIAL_STRUCTURE.structure);
     setGamePhase("playing");
     initializeAudio();
     audioManagerRef.current?.updateListenerFromPlayer(playerRef.current, "idle");
@@ -531,8 +555,54 @@ export default function EchoGame() {
           telemetryRef.current.movementDirection,
         );
 
+        const audioManager = audioManagerRef.current;
+        if (
+          audioManager &&
+          now - lastStructureDetectionRef.current >= STRUCTURE_DETECT_INTERVAL
+        ) {
+          const nextStructure = detectEnvironmentalStructure(
+            player,
+            audioManager.currentFacingDirection,
+            isWall,
+          );
+          const currentStructure = structureContextRef.current;
+          const changed =
+            nextStructure.structure !== currentStructure.structure ||
+            nextStructure.turnSide !== currentStructure.turnSide ||
+            nextStructure.cell.x !== currentStructure.cell.x ||
+            nextStructure.cell.y !== currentStructure.cell.y;
+          if (changed) {
+            structureContextRef.current = nextStructure;
+            setDetectedStructure(nextStructure.structure);
+            lastStructureCueRef.current = Math.min(
+              lastStructureCueRef.current,
+              now - STRUCTURE_CUE_INTERVAL + 480,
+            );
+          }
+          lastStructureDetectionRef.current = now;
+        }
+
+        let structureCuePlayed = false;
+        if (
+          audioManager &&
+          travelled > 0.001 &&
+          now - lastStructureCueRef.current >= STRUCTURE_CUE_INTERVAL
+        ) {
+          const pattern = createEnvironmentalAudioPattern(
+            structureContextRef.current,
+            player,
+            audioManager.currentFacingDirection,
+          );
+          pattern.forEach((cue) => audioManager.playSpatialCue(cue));
+          lastStructureCueRef.current = now;
+          lastObstacleProbeRef.current = now;
+          structureCuePlayed = true;
+        }
+
         if (
           travelled > 0.001 &&
+          !structureCuePlayed &&
+          now - lastStructureCueRef.current > 460 &&
           now - lastObstacleProbeRef.current >= OBSTACLE_PROBE_INTERVAL
         ) {
           const manager = audioManagerRef.current;
@@ -879,6 +949,13 @@ export default function EchoGame() {
             aria-label="Dark maze game area. Use WASD or arrow keys to move and Space to echo."
             onPointerDown={() => canvasRef.current?.focus()}
           />
+
+          {phase === "playing" && (
+            <div className="structure-debug-overlay" aria-live="polite">
+              <span>Audio structure</span>
+              <strong>{environmentalStructureLabel(detectedStructure)}</strong>
+            </div>
+          )}
 
           {phase === "intro" && (
             <div className="screen-overlay intro-screen">
