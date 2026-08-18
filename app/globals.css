@@ -132,6 +132,62 @@ canvas:focus-visible {
   flex-wrap: wrap;
 }
 
+.topbar-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 18px;
+}
+
+.audio-mode-control {
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: center;
+  gap: 4px 9px;
+}
+
+.audio-mode-label,
+.audio-mode-helper {
+  color: #70888b;
+  font-size: 0.6rem;
+  letter-spacing: 0.09em;
+}
+
+.audio-mode-label {
+  text-transform: uppercase;
+}
+
+.audio-mode-helper {
+  grid-column: 1 / -1;
+  text-align: right;
+}
+
+.audio-mode-options {
+  display: flex;
+  border: 1px solid rgba(150, 238, 244, 0.16);
+  background: rgba(150, 238, 244, 0.025);
+}
+
+.audio-mode-options button {
+  min-height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-right: 1px solid rgba(150, 238, 244, 0.12);
+  background: transparent;
+  color: #748d90;
+  cursor: pointer;
+  font-size: 0.64rem;
+}
+
+.audio-mode-options button:last-child {
+  border-right: 0;
+}
+
+.audio-mode-options button[aria-pressed="true"] {
+  background: rgba(150, 238, 244, 0.1);
+  color: #dbffff;
+}
+
 .text-button,
 .echo-button {
   color: var(--text);
@@ -248,6 +304,30 @@ canvas:focus-visible {
 .structure-debug-overlay strong {
   color: #b9e8ea;
   font-weight: 620;
+}
+
+.audio-first-warning {
+  position: absolute;
+  z-index: 4;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  padding: 7px 10px;
+  border: 1px solid rgba(233, 215, 181, 0.28);
+  background: rgba(15, 13, 10, 0.92);
+  color: #b9aaa0;
+  font-size: 0.68rem;
+  pointer-events: none;
+}
+
+.audio-first-warning strong {
+  color: var(--warm);
+  font-weight: 650;
 }
 
 .guide-panel {
@@ -662,6 +742,12 @@ kbd {
     gap: 7px;
   }
 
+  .topbar-tools {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 7px;
+  }
+
   .headphone-label {
     width: 100%;
     text-align: right;
@@ -743,10 +829,29 @@ kbd {
 
 @media (max-width: 620px) {
   .topbar {
+    flex-direction: column;
     align-items: flex-start;
   }
 
+  .topbar-tools {
+    width: 100%;
+    align-items: stretch;
+  }
+
+  .audio-mode-control {
+    grid-template-columns: auto 1fr;
+  }
+
+  .audio-mode-options {
+    justify-self: end;
+  }
+
+  .audio-mode-helper {
+    text-align: left;
+  }
+
   .audio-controls {
+    justify-content: flex-start;
     gap: 5px;
     flex-wrap: nowrap;
   }

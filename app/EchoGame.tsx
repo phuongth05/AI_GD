@@ -37,6 +37,7 @@ import {
 } from "./game";
 
 type GamePhase = "intro" | "playing" | "won";
+type AudioNavigationMode = "visual-audio" | "audio-first";
 
 interface Pulse extends Point {
   startedAt: number;
@@ -56,6 +57,7 @@ const ECHO_RADIUS = 6.3;
 const PLAYER_RADIUS = 0.22;
 const MOVE_SPEED = 2.85;
 const REVEAL_DURATION = 1_500;
+const AUDIO_FIRST_REVEAL_DURATION = 360;
 const OBSTACLE_PROBE_INTERVAL = 620;
 const OBSTACLE_PROBE_RANGE = 4.5;
 const STRUCTURE_CUE_INTERVAL = 1_850;
@@ -132,6 +134,7 @@ export default function EchoGame() {
   const reducedMotionRef = useRef(false);
   const mutedRef = useRef(false);
   const volumeRef = useRef(0.45);
+  const audioNavigationModeRef = useRef<AudioNavigationMode>("visual-audio");
   const audioManagerRef = useRef<AudioManager | null>(null);
 
   const [phase, setPhase] = useState<GamePhase>("intro");
@@ -147,6 +150,8 @@ export default function EchoGame() {
   const [debugTrigger, setDebugTrigger] = useState("Waiting for play");
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(0.45);
+  const [audioNavigationMode, setAudioNavigationMode] =
+    useState<AudioNavigationMode>("visual-audio");
   const [audioInitialized, setAudioInitialized] = useState(false);
   const [detectedStructure, setDetectedStructure] = useState(
     INITIAL_STRUCTURE.structure,
@@ -236,6 +241,22 @@ export default function EchoGame() {
       return nextMuted;
     });
   }, [initializeAudio]);
+
+  const handleAudioNavigationMode = useCallback(
+    (nextMode: AudioNavigationMode) => {
+      audioNavigationModeRef.current = nextMode;
+      setAudioNavigationMode(nextMode);
+      if (nextMode === "audio-first") {
+        revealsRef.current.clear();
+        if (!mutedRef.current) {
+          initializeAudio();
+          if (phaseRef.current === "playing") startAmbient();
+        }
+      }
+      window.setTimeout(() => canvasRef.current?.focus(), 0);
+    },
+    [initializeAudio, startAmbient],
+  );
 
   const handleTestAudio = useCallback(() => {
     mutedRef.current = false;
@@ -746,6 +767,10 @@ export default function EchoGame() {
       context.fillRect(0, 0, width, height);
 
       const player = playerRef.current;
+      const audioFirst = audioNavigationModeRef.current === "audio-first";
+      const activeRevealDuration = audioFirst
+        ? AUDIO_FIRST_REVEAL_DURATION
+        : REVEAL_DURATION;
       pulsesRef.current = pulsesRef.current.filter((pulse) => now - pulse.startedAt <= ECHO_DURATION);
       ripplesRef.current = ripplesRef.current.filter((ripple) => now - ripple.startedAt <= 430);
       trailRef.current = trailRef.current.filter((point) => now - point.time <= 900);
@@ -759,7 +784,7 @@ export default function EchoGame() {
             if (MAZE[y][x] !== "1") continue;
             const distance = Math.hypot(x + 0.5 - pulse.x, y + 0.5 - pulse.y);
             if (Math.abs(distance - radius) < (reducedMotionRef.current ? ECHO_RADIUS : 0.62)) {
-              revealsRef.current.set(`${x},${y}`, now + REVEAL_DURATION);
+              revealsRef.current.set(`${x},${y}`, now + activeRevealDuration);
             }
           }
         }
@@ -776,8 +801,19 @@ export default function EchoGame() {
           const distance = Math.hypot(x + 0.5 - player.x, y + 0.5 - player.y);
           const remaining = (revealsRef.current.get(`${x},${y}`) ?? 0) - now;
           let alpha = debugRef.current ? 0.42 : 0;
-          if (distance < 1.28) alpha = Math.max(alpha, (1.28 - distance) * 0.36);
-          if (remaining > 0) alpha = Math.max(alpha, 0.12 + (remaining / REVEAL_DURATION) * 0.7);
+          const localRadius = audioFirst ? 0.74 : 1.28;
+          const localStrength = audioFirst ? 0.18 : 0.36;
+          if (distance < localRadius) {
+            alpha = Math.max(alpha, (localRadius - distance) * localStrength);
+          }
+          if (remaining > 0) {
+            alpha = Math.max(
+              alpha,
+              audioFirst
+                ? 0.03 + (remaining / activeRevealDuration) * 0.13
+                : 0.12 + (remaining / activeRevealDuration) * 0.7,
+            );
+          }
           if (victoryReveal > 0 && distance < victoryReveal) {
             alpha = Math.max(alpha, Math.min(0.74, 0.2 + (victoryReveal - distance) * 0.12));
           }
@@ -795,11 +831,20 @@ export default function EchoGame() {
 
       const exitDistance = Math.hypot(EXIT.x + 0.5 - player.x, EXIT.y + 0.5 - player.y);
       let exitAlpha = debugRef.current ? 0.55 : 0;
-      if (exitDistance < 1.8) exitAlpha = Math.max(exitAlpha, 0.2 + (1.8 - exitDistance) * 0.4);
+      if (exitDistance < 1.8) {
+        exitAlpha = Math.max(
+          exitAlpha,
+          audioFirst
+            ? 0.08 + (1.8 - exitDistance) * 0.15
+            : 0.2 + (1.8 - exitDistance) * 0.4,
+        );
+      }
       for (const pulse of pulsesRef.current) {
         const progress = Math.min(1, (now - pulse.startedAt) / ECHO_DURATION);
         const radius = (reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2)) * ECHO_RADIUS;
-        if (Math.abs(exitDistance - radius) < 0.72) exitAlpha = 0.8;
+        if (Math.abs(exitDistance - radius) < 0.72) {
+          exitAlpha = audioFirst ? 0.2 : 0.8;
+        }
       }
       if (phaseRef.current === "won") exitAlpha = 1;
       if (exitAlpha > 0) {
@@ -836,7 +881,9 @@ export default function EchoGame() {
         const radius = easedProgress * ECHO_RADIUS * scale;
         context.beginPath();
         context.arc(offsetX + pulse.x * scale, offsetY + pulse.y * scale, radius, 0, Math.PI * 2);
-        context.strokeStyle = `rgba(132, 238, 246, ${0.65 * (1 - progress)})`;
+        context.strokeStyle = `rgba(132, 238, 246, ${
+          (audioFirst ? 0.18 : 0.65) * (1 - progress)
+        })`;
         context.lineWidth = Math.max(1, scale * 0.08);
         context.stroke();
       }
@@ -912,31 +959,57 @@ export default function EchoGame() {
             <h1>ECHO STEPS</h1>
           </div>
         </div>
-        <div className="audio-controls" aria-label="Audio controls">
-          <span className="headphone-label">Headphones recommended</span>
-          <button
-            className="text-button"
-            type="button"
-            aria-pressed={!muted}
-            onClick={handleAudioToggle}
-          >
-            {muted ? "Audio Off" : "Audio On"}
-          </button>
-          <label className="volume-control">
-            <span>Master Volume</span>
-            <input
-              type="range"
-              min="0"
-              max="1"
-              step="0.05"
-              value={volume}
-              onChange={(event) => setVolume(Number(event.target.value))}
-              aria-label="Master audio volume"
-            />
-          </label>
-          <button className="test-audio-button" type="button" onClick={handleTestAudio}>
-            Test Audio
-          </button>
+        <div className="topbar-tools">
+          <div className="audio-mode-control">
+            <span className="audio-mode-label" id="audio-mode-label">
+              Audio Navigation Mode
+            </span>
+            <div className="audio-mode-options" role="group" aria-labelledby="audio-mode-label">
+              <button
+                type="button"
+                aria-pressed={audioNavigationMode === "visual-audio"}
+                onClick={() => handleAudioNavigationMode("visual-audio")}
+              >
+                Visual + Audio
+              </button>
+              <button
+                type="button"
+                aria-pressed={audioNavigationMode === "audio-first"}
+                aria-describedby="audio-mode-helper"
+                onClick={() => handleAudioNavigationMode("audio-first")}
+              >
+                Audio-First
+              </button>
+            </div>
+            <span className="audio-mode-helper" id="audio-mode-helper">
+              Use headphones for directional audio.
+            </span>
+          </div>
+          <div className="audio-controls" aria-label="Audio controls">
+            <button
+              className="text-button"
+              type="button"
+              aria-pressed={!muted}
+              onClick={handleAudioToggle}
+            >
+              {muted ? "Audio Off" : "Audio On"}
+            </button>
+            <label className="volume-control">
+              <span>Master Volume</span>
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.05"
+                value={volume}
+                onChange={(event) => setVolume(Number(event.target.value))}
+                aria-label="Master audio volume"
+              />
+            </label>
+            <button className="test-audio-button" type="button" onClick={handleTestAudio}>
+              Test Audio
+            </button>
+          </div>
         </div>
       </header>
 
@@ -954,6 +1027,13 @@ export default function EchoGame() {
             <div className="structure-debug-overlay" aria-live="polite">
               <span>Audio structure</span>
               <strong>{environmentalStructureLabel(detectedStructure)}</strong>
+            </div>
+          )}
+
+          {audioNavigationMode === "audio-first" && muted && (
+            <div className="audio-first-warning" role="alert">
+              <strong>Audio is off.</strong>
+              <span>Audio-First is intended for headphone use.</span>
             </div>
           )}
 
