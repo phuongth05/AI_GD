@@ -5,6 +5,9 @@ import { AudioManager, type FacingDirection } from "./audio/AudioManager";
 import {
   probeDirectionalObstacles,
   selectInformativeObstacleProbes,
+  stabilizeObstacleProbes,
+  type ObstacleProbe,
+  type ObstacleProbeDirection,
 } from "./audio/DirectionalObstacleProbe";
 import {
   COLS,
@@ -47,7 +50,7 @@ const ECHO_RADIUS = 6.3;
 const PLAYER_RADIUS = 0.22;
 const MOVE_SPEED = 2.85;
 const REVEAL_DURATION = 1_500;
-const OBSTACLE_PROBE_INTERVAL = 580;
+const OBSTACLE_PROBE_INTERVAL = 620;
 const OBSTACLE_PROBE_RANGE = 4.5;
 
 function createTelemetry(now: number): Telemetry {
@@ -93,6 +96,9 @@ export default function EchoGame() {
   const lastFrameRef = useRef(0);
   const lastTrailRef = useRef(0);
   const lastObstacleProbeRef = useRef(-Infinity);
+  const previousObstacleProbesRef = useRef<ObstacleProbe[]>([]);
+  const previousObstacleDirectionsRef = useRef<ObstacleProbeDirection[]>([]);
+  const previousProbeFacingRef = useRef<Exclude<FacingDirection, "idle">>("east");
   const lastTelemetryRef = useRef(0);
   const lastAgentCheckRef = useRef(0);
   const lastHintAtRef = useRef(0);
@@ -374,6 +380,9 @@ export default function EchoGame() {
     lastFrameRef.current = now;
     lastTrailRef.current = now;
     lastObstacleProbeRef.current = -Infinity;
+    previousObstacleProbesRef.current = [];
+    previousObstacleDirectionsRef.current = [];
+    previousProbeFacingRef.current = "east";
     lastTelemetryRef.current = now;
     lastAgentCheckRef.current = now;
     startedAtRef.current = now;
@@ -528,13 +537,31 @@ export default function EchoGame() {
         ) {
           const manager = audioManagerRef.current;
           if (manager) {
-            const probes = probeDirectionalObstacles(
+            const facing = manager.currentFacingDirection;
+            if (facing !== previousProbeFacingRef.current) {
+              previousObstacleProbesRef.current = [];
+              previousObstacleDirectionsRef.current = [];
+              previousProbeFacingRef.current = facing;
+            }
+            const rawProbes = probeDirectionalObstacles(
               player,
-              manager.currentFacingDirection,
+              facing,
               isWall,
               OBSTACLE_PROBE_RANGE,
             );
-            const informativeProbes = selectInformativeObstacleProbes(probes, 2);
+            const probes = stabilizeObstacleProbes(
+              rawProbes,
+              previousObstacleProbesRef.current,
+            );
+            const informativeProbes = selectInformativeObstacleProbes(
+              probes,
+              2,
+              previousObstacleDirectionsRef.current,
+            );
+            previousObstacleProbesRef.current = probes;
+            previousObstacleDirectionsRef.current = informativeProbes.map(
+              (probe) => probe.direction,
+            );
             informativeProbes.forEach((probe, index) => {
               const strength = Math.max(
                 0,
@@ -549,12 +576,13 @@ export default function EchoGame() {
                 },
                 frequency,
                 endFrequency: frequency * (1.04 + strength * 0.04),
-                duration: 0.065 + strength * 0.035,
+                duration: 0.09 + strength * 0.04,
                 gain: 0.007 + Math.pow(strength, 1.25) * 0.04,
                 type: "sine",
-                delay: index * 0.095,
+                delay: index * 0.12,
                 refDistance: 0.9,
                 maxDistance: OBSTACLE_PROBE_RANGE + 1,
+                rolloffFactor: 1.2,
               });
             });
           }

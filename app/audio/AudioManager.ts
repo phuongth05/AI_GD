@@ -19,6 +19,7 @@ export interface SpatialCueOptions extends ToneSourceOptions {
   position: AudioWorldPosition;
   maxDistance?: number;
   refDistance?: number;
+  rolloffFactor?: number;
 }
 
 interface ToneSource {
@@ -48,11 +49,11 @@ interface WindowWithLegacyAudio extends Window {
   webkitAudioContext?: typeof AudioContext;
 }
 
-const DIRECTION_VECTORS: Record<Exclude<FacingDirection, "idle">, { x: number; z: number }> = {
-  north: { x: 0, z: -1 },
-  south: { x: 0, z: 1 },
-  east: { x: 1, z: 0 },
-  west: { x: -1, z: 0 },
+const DIRECTION_YAWS: Record<Exclude<FacingDirection, "idle">, number> = {
+  east: 0,
+  south: Math.PI / 2,
+  west: Math.PI,
+  north: -Math.PI / 2,
 };
 
 /**
@@ -69,6 +70,8 @@ export class AudioManager {
   private enabled = true;
   private masterVolume = 0.45;
   private facing: Exclude<FacingDirection, "idle"> = "east";
+  private listenerYaw = 0;
+  private listenerForward = { x: 1, z: 0 };
   private listenerPosition: AudioWorldPosition = { x: 0, y: 0, z: 0 };
   private readonly onInitialized?: () => void;
 
@@ -179,33 +182,57 @@ export class AudioManager {
     if (!source || !this.context || !this.masterGain) return false;
     const { position } = options;
 
+    let connected = false;
     if (typeof this.context.createPanner === "function") {
-      const panner = this.context.createPanner() as LegacyPannerNode;
-      panner.panningModel = "HRTF";
-      panner.distanceModel = "inverse";
-      panner.refDistance = options.refDistance ?? 0.8;
-      panner.maxDistance = options.maxDistance ?? 14;
-      panner.rolloffFactor = 1.15;
-      if (panner.positionX) {
-        panner.positionX.setValueAtTime(position.x, source.startAt);
-        panner.positionY.setValueAtTime(position.y ?? 0, source.startAt);
-        panner.positionZ.setValueAtTime(position.z, source.startAt);
-      } else {
-        panner.setPosition?.(position.x, position.y ?? 0, position.z);
+      try {
+        const panner = this.context.createPanner() as LegacyPannerNode;
+        panner.panningModel = "HRTF";
+        panner.distanceModel = "inverse";
+        panner.refDistance = options.refDistance ?? 0.8;
+        panner.maxDistance = Math.max(
+          panner.refDistance + 0.1,
+          options.maxDistance ?? 14,
+        );
+        panner.rolloffFactor = options.rolloffFactor ?? 1.15;
+        panner.coneInnerAngle = 360;
+        panner.coneOuterAngle = 360;
+        if (panner.positionX) {
+          panner.positionX.setValueAtTime(position.x, source.startAt);
+          panner.positionY.setValueAtTime(position.y ?? 0, source.startAt);
+          panner.positionZ.setValueAtTime(position.z, source.startAt);
+        } else {
+          panner.setPosition?.(position.x, position.y ?? 0, position.z);
+        }
+        source.envelope.connect(panner).connect(this.masterGain);
+        connected = true;
+      } catch {
+        connected = false;
       }
-      source.envelope.connect(panner).connect(this.masterGain);
-    } else if (typeof this.context.createStereoPanner === "function") {
+    }
+
+    if (!connected && typeof this.context.createStereoPanner === "function") {
       const panner = this.context.createStereoPanner();
-      const forward = DIRECTION_VECTORS[this.facing];
+      const distanceGain = this.createDistanceGain(options, source.startAt);
+      const forward = this.listenerForward;
       const right = { x: -forward.z, z: forward.x };
       const offsetX = position.x - this.listenerPosition.x;
       const offsetZ = position.z - this.listenerPosition.z;
-      const distance = Math.max(1, Math.hypot(offsetX, offsetZ));
-      const pan = Math.max(-1, Math.min(1, (offsetX * right.x + offsetZ * right.z) / distance));
-      panner.pan.setValueAtTime(pan, source.startAt);
-      source.envelope.connect(panner).connect(this.masterGain);
-    } else {
-      source.envelope.connect(this.masterGain);
+      const distance = Math.max(0.001, Math.hypot(offsetX, offsetZ));
+      const pan = Math.max(
+        -1,
+        Math.min(1, (offsetX * right.x + offsetZ * right.z) / distance),
+      );
+      panner.pan.setTargetAtTime(pan, source.startAt, 0.018);
+      source.envelope
+        .connect(distanceGain)
+        .connect(panner)
+        .connect(this.masterGain);
+      connected = true;
+    }
+
+    if (!connected) {
+      const distanceGain = this.createDistanceGain(options, source.startAt);
+      source.envelope.connect(distanceGain).connect(this.masterGain);
     }
 
     this.startToneSource(source);
@@ -218,12 +245,22 @@ export class AudioManager {
   ): void {
     this.listenerPosition = { x: player.x, y: 0, z: player.y };
     if (direction !== "idle") this.facing = direction;
+    const targetYaw = DIRECTION_YAWS[this.facing];
+    const yawDelta = Math.atan2(
+      Math.sin(targetYaw - this.listenerYaw),
+      Math.cos(targetYaw - this.listenerYaw),
+    );
+    this.listenerYaw += yawDelta * 0.22;
+    this.listenerForward = {
+      x: Math.cos(this.listenerYaw),
+      z: Math.sin(this.listenerYaw),
+    };
     this.applyListenerPose();
   }
 
   testSpatialAudio(): boolean {
     if (!this.context || !this.enabled) return false;
-    const forward = DIRECTION_VECTORS[this.facing];
+    const forward = this.listenerForward;
     const right = { x: -forward.z, z: forward.x };
     const base = this.listenerPosition;
     const cuePosition = (side: number): AudioWorldPosition => ({
@@ -283,23 +320,54 @@ export class AudioManager {
     source.oscillator.stop(source.stopAt + 0.025);
   }
 
+  private createDistanceGain(
+    options: SpatialCueOptions,
+    at: number,
+  ): GainNode {
+    const context = this.context as AudioContext;
+    const gain = context.createGain();
+    const offsetX = options.position.x - this.listenerPosition.x;
+    const offsetY = (options.position.y ?? 0) - (this.listenerPosition.y ?? 0);
+    const offsetZ = options.position.z - this.listenerPosition.z;
+    const distance = Math.hypot(offsetX, offsetY, offsetZ);
+    const refDistance = Math.max(0.01, options.refDistance ?? 0.8);
+    const maxDistance = Math.max(refDistance, options.maxDistance ?? 14);
+    const rolloff = Math.max(0, options.rolloffFactor ?? 1.15);
+    const clampedDistance = Math.min(maxDistance, Math.max(refDistance, distance));
+    const attenuation =
+      refDistance /
+      (refDistance + rolloff * (clampedDistance - refDistance));
+    gain.gain.setValueAtTime(Math.max(0.035, Math.min(1, attenuation)), at);
+    return gain;
+  }
+
+  private smoothAudioParam(
+    parameter: AudioParam,
+    value: number,
+    at: number,
+    timeConstant: number,
+  ): void {
+    parameter.cancelScheduledValues(at);
+    parameter.setTargetAtTime(value, at, timeConstant);
+  }
+
   private applyListenerPose(): void {
     if (!this.context) return;
     const listener = this.context.listener as LegacyAudioListener;
-    const forward = DIRECTION_VECTORS[this.facing];
+    const forward = this.listenerForward;
     const at = this.context.currentTime;
     const { x, y = 0, z } = this.listenerPosition;
 
     if (listener.positionX) {
-      listener.positionX.setValueAtTime(x, at);
-      listener.positionY.setValueAtTime(y, at);
-      listener.positionZ.setValueAtTime(z, at);
-      listener.forwardX.setValueAtTime(forward.x, at);
-      listener.forwardY.setValueAtTime(0, at);
-      listener.forwardZ.setValueAtTime(forward.z, at);
-      listener.upX.setValueAtTime(0, at);
-      listener.upY.setValueAtTime(1, at);
-      listener.upZ.setValueAtTime(0, at);
+      this.smoothAudioParam(listener.positionX, x, at, 0.018);
+      this.smoothAudioParam(listener.positionY, y, at, 0.018);
+      this.smoothAudioParam(listener.positionZ, z, at, 0.018);
+      this.smoothAudioParam(listener.forwardX, forward.x, at, 0.028);
+      this.smoothAudioParam(listener.forwardY, 0, at, 0.028);
+      this.smoothAudioParam(listener.forwardZ, forward.z, at, 0.028);
+      this.smoothAudioParam(listener.upX, 0, at, 0.028);
+      this.smoothAudioParam(listener.upY, 1, at, 0.028);
+      this.smoothAudioParam(listener.upZ, 0, at, 0.028);
     } else {
       listener.setPosition?.(x, y, z);
       listener.setOrientation?.(forward.x, 0, forward.z, 0, 1, 0);

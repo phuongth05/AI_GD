@@ -133,13 +133,18 @@ export function probeDirectionalObstacles(
 export function selectInformativeObstacleProbes(
   probes: ObstacleProbe[],
   limit = 2,
+  preferredDirections: ObstacleProbeDirection[] = [],
 ): ObstacleProbe[] {
   const audible = probes
     .filter((probe) => probe.proximity >= 0.18)
     .sort((a, b) => {
       const aScore = a.proximity + DIRECTION_BIAS[a.direction];
       const bScore = b.proximity + DIRECTION_BIAS[b.direction];
-      return bScore - aScore;
+      const aStableScore =
+        aScore + (preferredDirections.includes(a.direction) ? 0.055 : 0);
+      const bStableScore =
+        bScore + (preferredDirections.includes(b.direction) ? 0.055 : 0);
+      return bStableScore - aStableScore;
     });
 
   if (audible.length <= 1 || limit <= 1) return audible.slice(0, limit);
@@ -154,3 +159,40 @@ export function selectInformativeObstacleProbes(
   return selected.slice(0, limit);
 }
 
+/**
+ * Dampens small frame-to-frame changes without hiding a newly discovered
+ * surface. Approaching walls update faster than receding walls.
+ */
+export function stabilizeObstacleProbes(
+  probes: ObstacleProbe[],
+  previousProbes: ObstacleProbe[],
+): ObstacleProbe[] {
+  const previousByDirection = new Map(
+    previousProbes.map((probe) => [probe.direction, probe]),
+  );
+
+  return probes.map((probe) => {
+    const previous = previousByDirection.get(probe.direction);
+    if (!previous || Math.abs(previous.distance - probe.distance) > 1.35) {
+      return probe;
+    }
+
+    const currentWeight = probe.distance < previous.distance ? 0.68 : 0.44;
+    const previousWeight = 1 - currentWeight;
+    return {
+      ...probe,
+      distance:
+        previous.distance * previousWeight + probe.distance * currentWeight,
+      proximity:
+        previous.proximity * previousWeight + probe.proximity * currentWeight,
+      hitPosition: {
+        x:
+          previous.hitPosition.x * previousWeight +
+          probe.hitPosition.x * currentWeight,
+        y:
+          previous.hitPosition.y * previousWeight +
+          probe.hitPosition.y * currentWeight,
+      },
+    };
+  });
+}
