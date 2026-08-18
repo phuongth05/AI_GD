@@ -24,6 +24,7 @@ import {
   SPAWN,
   detectLoop,
   getNavigationContext,
+  hasPlayerEnteredExit,
   isWall,
   localHint,
   shortestPath,
@@ -124,6 +125,7 @@ export default function EchoGame() {
   const lastHintAtRef = useRef(0);
   const startedAtRef = useRef(0);
   const wonAtRef = useRef(0);
+  const hasCompletedGameRef = useRef(false);
   const pausedAtRef = useRef(0);
   const previousBestDistanceRef = useRef(Infinity);
   const lastCollisionCueRef = useRef(-Infinity);
@@ -619,6 +621,7 @@ export default function EchoGame() {
     lastTelemetryRef.current = now;
     lastAgentCheckRef.current = now;
     startedAtRef.current = now;
+    hasCompletedGameRef.current = false;
     pausedAtRef.current = 0;
     lastHintAtRef.current = now;
     previousBestDistanceRef.current = shortestPath(SPAWN).length - 1;
@@ -741,7 +744,8 @@ export default function EchoGame() {
 
   const completeGame = useCallback(
     (now: number) => {
-      if (gameStateRef.current !== "PLAYING") return;
+      if (gameStateRef.current !== "PLAYING" || hasCompletedGameRef.current) return;
+      hasCompletedGameRef.current = true;
       wonAtRef.current = now;
       pendingHintRef.current?.abort();
       pendingHintRef.current = null;
@@ -749,7 +753,8 @@ export default function EchoGame() {
       cancelGameplaySequence();
       wallSchedulerRef.current.reset();
       stopAmbient();
-      tone(392, 0.9, 0.055, "sine", 784);
+      setCurrentCollision("NONE");
+      tone(392, 0.9, 0.045, "sine", 784);
       setStats({
         duration: now - startedAtRef.current,
         echoes: telemetryRef.current.echoUses,
@@ -986,8 +991,7 @@ export default function EchoGame() {
           lastAgentCheckRef.current = now;
         }
 
-        const exitDistance = Math.hypot(player.x - (EXIT.x + 0.5), player.y - (EXIT.y + 0.5));
-        if (exitDistance < 0.38) {
+        if (hasPlayerEnteredExit(player, PLAYER_RADIUS)) {
           completeGame(now);
         }
       }

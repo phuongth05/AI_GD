@@ -114,6 +114,22 @@ export function worldToCell(position: Point): Cell {
   };
 }
 
+export function playerBodyEntersCell(
+  position: Point,
+  radius: number,
+  cell: Cell,
+): boolean {
+  const nearestX = Math.max(cell.x, Math.min(position.x, cell.x + 1));
+  const nearestY = Math.max(cell.y, Math.min(position.y, cell.y + 1));
+  const dx = position.x - nearestX;
+  const dy = position.y - nearestY;
+  return dx * dx + dy * dy <= radius * radius;
+}
+
+export function hasPlayerEnteredExit(position: Point, radius: number): boolean {
+  return playerBodyEntersCell(position, radius, EXIT);
+}
+
 export function cellKey(cell: Cell): string {
   return `${cell.x},${cell.y}`;
 }
