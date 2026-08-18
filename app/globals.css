@@ -525,6 +525,25 @@ kbd {
   margin: 0 0 25px;
 }
 
+.menu-control-list div {
+  grid-template-columns: minmax(140px, 175px) 1fr;
+}
+
+.headphone-recommendation {
+  margin: 0 0 24px;
+  color: #87cbd1;
+  font-size: 0.72rem;
+  font-weight: 650;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+}
+
+.menu-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
 .primary-button {
   min-height: 48px;
   padding: 0 20px;
@@ -544,6 +563,26 @@ kbd {
 .primary-button:hover {
   background: rgba(148, 235, 242, 0.16);
   border-color: rgba(174, 244, 249, 0.84);
+  transform: translateY(-1px);
+}
+
+.secondary-button {
+  min-height: 48px;
+  padding: 0 20px;
+  border: 1px solid rgba(151, 181, 185, 0.24);
+  background: rgba(12, 18, 22, 0.56);
+  color: #aabbbd;
+  cursor: pointer;
+  font-weight: 620;
+  letter-spacing: 0.035em;
+  transition: background 180ms ease, border-color 180ms ease, color 180ms ease,
+    transform 180ms ease;
+}
+
+.secondary-button:hover {
+  border-color: rgba(174, 244, 249, 0.5);
+  background: rgba(148, 235, 242, 0.07);
+  color: var(--cyan-bright);
   transform: translateY(-1px);
 }
 
@@ -1012,7 +1051,8 @@ kbd {
     transition-duration: 0.01ms !important;
   }
 
-  .primary-button:hover {
+  .primary-button:hover,
+  .secondary-button:hover {
     transform: none;
   }
 }

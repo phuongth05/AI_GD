@@ -1,7 +1,7 @@
 export type GameState = "MENU" | "TUTORIAL" | "PLAYING" | "PAUSED" | "VICTORY";
 
 const ALLOWED_TRANSITIONS: Record<GameState, readonly GameState[]> = {
-  MENU: ["TUTORIAL"],
+  MENU: ["TUTORIAL", "PLAYING"],
   TUTORIAL: ["PLAYING"],
   PLAYING: ["PAUSED", "VICTORY"],
   PAUSED: ["PLAYING"],

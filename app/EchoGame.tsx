@@ -652,14 +652,15 @@ export default function EchoGame() {
   }, [cancelGameplaySequence, initializeAudio, startAmbient]);
 
   const startGame = useCallback(() => {
-    if (gameStateRef.current === "MENU") {
-      transitionTo("TUTORIAL");
-      return;
-    }
-    if (gameStateRef.current !== "TUTORIAL") return;
+    if (gameStateRef.current !== "MENU" && gameStateRef.current !== "TUTORIAL") return;
     initializeRun(performance.now());
     transitionTo("PLAYING");
   }, [initializeRun, transitionTo]);
+
+  const showTutorial = useCallback(() => {
+    if (gameStateRef.current !== "MENU") return;
+    transitionTo("TUTORIAL");
+  }, [transitionTo]);
 
   const pauseGame = useCallback(() => {
     if (gameStateRef.current !== "PLAYING") return;
@@ -1309,13 +1310,23 @@ export default function EchoGame() {
 
           {gameState === "MENU" && (
             <div className="screen-overlay intro-screen">
-              <div className="intro-copy">
-                <p className="eyebrow">Find your way through the darkness</p>
-                <h2>Echo Steps</h2>
-                <p>Listen carefully. The maze will answer in sound.</p>
-                <button className="primary-button" type="button" onClick={startGame}>
-                  Begin <span aria-hidden="true">→</span>
-                </button>
+              <div className="intro-copy menu-copy">
+                <p className="eyebrow">Navigate what you cannot see.</p>
+                <h2>ECHO STEPS</h2>
+                <p>Use sound and echo to find your way through the maze.</p>
+                <div className="control-list menu-control-list" aria-label="Game controls">
+                  <div><kbd>WASD / Arrow Keys</kbd><span>Move</span></div>
+                  <div><kbd>SPACE</kbd><span>Echo</span></div>
+                </div>
+                <p className="headphone-recommendation">Headphones strongly recommended</p>
+                <div className="menu-actions">
+                  <button className="primary-button" type="button" onClick={startGame}>
+                    START <span aria-hidden="true">→</span>
+                  </button>
+                  <button className="secondary-button" type="button" onClick={showTutorial}>
+                    HOW TO PLAY
+                  </button>
+                </div>
               </div>
             </div>
           )}
