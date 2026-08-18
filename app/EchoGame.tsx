@@ -36,8 +36,8 @@ import {
   type Point,
   type Telemetry,
 } from "./game";
+import { canTransitionGameState, type GameState } from "./game-state";
 
-type GamePhase = "intro" | "playing" | "won";
 type AudioNavigationMode = "visual-audio" | "audio-first";
 
 interface Pulse extends Point {
@@ -99,7 +99,7 @@ function wordCount(value: string): number {
 export default function EchoGame() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<number | null>(null);
-  const phaseRef = useRef<GamePhase>("intro");
+  const gameStateRef = useRef<GameState>("MENU");
   const playerRef = useRef<Point>({ x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 });
   const keysRef = useRef(new Set<string>());
   const pulsesRef = useRef<Pulse[]>([]);
@@ -124,6 +124,7 @@ export default function EchoGame() {
   const lastHintAtRef = useRef(0);
   const startedAtRef = useRef(0);
   const wonAtRef = useRef(0);
+  const pausedAtRef = useRef(0);
   const previousBestDistanceRef = useRef(Infinity);
   const lastCollisionCueRef = useRef(-Infinity);
   const hintCountRef = useRef(0);
@@ -138,7 +139,7 @@ export default function EchoGame() {
   const blindNavigationRef = useRef(false);
   const audioManagerRef = useRef<AudioManager | null>(null);
 
-  const [phase, setPhase] = useState<GamePhase>("intro");
+  const [gameState, setGameState] = useState<GameState>("MENU");
   const [hint, setHint] = useState<AgentHint>({
     hint: "Listen to the space around you.",
     intent: "encouragement",
@@ -181,9 +182,10 @@ export default function EchoGame() {
     hints: 0,
   });
 
-  const setGamePhase = useCallback((next: GamePhase) => {
-    phaseRef.current = next;
-    setPhase(next);
+  const transitionTo = useCallback((next: GameState) => {
+    if (!canTransitionGameState(gameStateRef.current, next)) return;
+    gameStateRef.current = next;
+    setGameState(next);
   }, []);
 
   useEffect(() => {
@@ -328,6 +330,7 @@ export default function EchoGame() {
 
   const playIsolatedGameplayCue = useCallback(
     (family: GameplayCueFamily, direction: CardinalDirection) => {
+      if (gameStateRef.current !== "PLAYING") return;
       mutedRef.current = false;
       setMuted(false);
       const manager = audioManagerRef.current;
@@ -368,7 +371,7 @@ export default function EchoGame() {
       if (!nextMuted) {
         manager?.setEnabled(true);
         initializeAudio();
-        if (phaseRef.current === "playing") manager?.startAmbient();
+        if (gameStateRef.current === "PLAYING") manager?.startAmbient();
       } else {
         cancelGameplaySequence();
         manager?.setEnabled(false);
@@ -385,7 +388,7 @@ export default function EchoGame() {
         revealsRef.current.clear();
         if (!mutedRef.current) {
           initializeAudio();
-          if (phaseRef.current === "playing") startAmbient();
+          if (gameStateRef.current === "PLAYING") startAmbient();
         }
       }
       window.setTimeout(() => canvasRef.current?.focus(), 0);
@@ -402,8 +405,15 @@ export default function EchoGame() {
   }, []);
 
   const handleTestAudio = useCallback(() => {
-    playIsolatedGameplayCue("ECHO", "EAST");
+    mutedRef.current = false;
+    setMuted(false);
     const manager = audioManagerRef.current;
+    manager?.setEnabled(true);
+    manager?.setMasterVolume(volumeRef.current);
+    if (initializeAudio()) {
+      manager?.cancelGameplayCues();
+      manager?.playGameplayCue({ family: "ECHO", direction: "EAST" });
+    }
     setAudioDebug({
       x: playerRef.current.x,
       z: playerRef.current.y,
@@ -411,7 +421,7 @@ export default function EchoGame() {
       facing: manager?.currentFacingDirection ?? "east",
       spatializer: manager?.spatializer ?? "HRTF",
     });
-  }, [playIsolatedGameplayCue]);
+  }, [initializeAudio]);
 
   const canOccupy = useCallback((x: number, y: number): boolean => {
     const minX = Math.floor(x - PLAYER_RADIUS);
@@ -438,6 +448,7 @@ export default function EchoGame() {
       attemptedY: number,
       direction: CardinalDirection,
     ) => {
+      if (gameStateRef.current !== "PLAYING") return;
       if (now - lastCollisionCueRef.current < COLLISION_AUDIO_COOLDOWN) return;
       lastCollisionCueRef.current = now;
       const telemetry = telemetryRef.current;
@@ -469,7 +480,7 @@ export default function EchoGame() {
 
   const emitEcho = useCallback(
     (now = performance.now()) => {
-      if (phaseRef.current !== "playing" || now - lastEchoRef.current < ECHO_COOLDOWN) {
+      if (gameStateRef.current !== "PLAYING" || now - lastEchoRef.current < ECHO_COOLDOWN) {
         return;
       }
       lastEchoRef.current = now;
@@ -511,7 +522,7 @@ export default function EchoGame() {
   );
 
   const requestHint = useCallback(async (trigger: AgentTrigger, navigation: NavigationContext) => {
-    if (!trigger.shouldRequest || pendingHintRef.current || phaseRef.current !== "playing") return;
+    if (!trigger.shouldRequest || pendingHintRef.current || gameStateRef.current !== "PLAYING") return;
     const controller = new AbortController();
     pendingHintRef.current = controller;
     setGuideStatus("listening");
@@ -563,32 +574,31 @@ export default function EchoGame() {
       ) {
         throw new Error("Invalid guide response");
       }
-      if (phaseRef.current === "playing" && pendingHintRef.current === controller) {
+      if (gameStateRef.current === "PLAYING" && pendingHintRef.current === controller) {
         setHint(candidate as AgentHint);
       }
     } catch {
-      if (phaseRef.current === "playing" && pendingHintRef.current === controller) {
+      if (gameStateRef.current === "PLAYING" && pendingHintRef.current === controller) {
         setHint(fallback);
       }
     } finally {
       window.clearTimeout(timeout);
       if (pendingHintRef.current === controller) {
         pendingHintRef.current = null;
-        if (phaseRef.current === "playing") {
+        if (gameStateRef.current === "PLAYING") {
           lastHintAtRef.current = performance.now();
           hintCountRef.current += 1;
           unsuccessfulHintsRef.current += 1;
           setGuideStatus("speaking");
           window.setTimeout(() => {
-            if (phaseRef.current === "playing") setGuideStatus("quiet");
+            if (gameStateRef.current === "PLAYING") setGuideStatus("quiet");
           }, 2_200);
         }
       }
     }
   }, []);
 
-  const resetGame = useCallback(() => {
-    const now = performance.now();
+  const initializeRun = useCallback((now: number) => {
     pendingHintRef.current?.abort();
     pendingHintRef.current = null;
     playerRef.current = { x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 };
@@ -609,6 +619,7 @@ export default function EchoGame() {
     lastTelemetryRef.current = now;
     lastAgentCheckRef.current = now;
     startedAtRef.current = now;
+    pausedAtRef.current = 0;
     lastHintAtRef.current = now;
     previousBestDistanceRef.current = shortestPath(SPAWN).length - 1;
     hintCountRef.current = 0;
@@ -627,7 +638,6 @@ export default function EchoGame() {
     );
     setAudioPriority("NONE");
     setAudioOutput("NONE");
-    setGamePhase("playing");
     initializeAudio();
     audioManagerRef.current?.updateListenerFromPlayer(playerRef.current, "east");
     setAudioDebug({
@@ -639,7 +649,117 @@ export default function EchoGame() {
     });
     startAmbient();
     window.setTimeout(() => canvasRef.current?.focus(), 0);
-  }, [cancelGameplaySequence, initializeAudio, setGamePhase, startAmbient]);
+  }, [cancelGameplaySequence, initializeAudio, startAmbient]);
+
+  const startGame = useCallback(() => {
+    if (gameStateRef.current === "MENU") {
+      transitionTo("TUTORIAL");
+      return;
+    }
+    if (gameStateRef.current !== "TUTORIAL") return;
+    initializeRun(performance.now());
+    transitionTo("PLAYING");
+  }, [initializeRun, transitionTo]);
+
+  const pauseGame = useCallback(() => {
+    if (gameStateRef.current !== "PLAYING") return;
+    pausedAtRef.current = performance.now();
+    keysRef.current.clear();
+    pendingHintRef.current?.abort();
+    pendingHintRef.current = null;
+    cancelGameplaySequence();
+    wallSchedulerRef.current.reset();
+    stopAmbient();
+    setGuideStatus("quiet");
+    transitionTo("PAUSED");
+  }, [cancelGameplaySequence, stopAmbient, transitionTo]);
+
+  const resumeGame = useCallback(() => {
+    if (gameStateRef.current !== "PAUSED") return;
+    const now = performance.now();
+    const pausedFor = Math.max(0, now - pausedAtRef.current);
+    const shift = (timestamp: number) =>
+      Number.isFinite(timestamp) ? timestamp + pausedFor : timestamp;
+
+    startedAtRef.current = shift(startedAtRef.current);
+    lastEchoRef.current = shift(lastEchoRef.current);
+    lastTrailRef.current = shift(lastTrailRef.current);
+    lastHintAtRef.current = shift(lastHintAtRef.current);
+    lastCollisionCueRef.current = shift(lastCollisionCueRef.current);
+    wallSuppressedUntilRef.current = shift(wallSuppressedUntilRef.current);
+    pulsesRef.current = pulsesRef.current.map((pulse) => ({
+      ...pulse,
+      startedAt: shift(pulse.startedAt),
+    }));
+    ripplesRef.current = ripplesRef.current.map((ripple) => ({
+      ...ripple,
+      startedAt: shift(ripple.startedAt),
+    }));
+    trailRef.current = trailRef.current.map((point) => ({
+      ...point,
+      time: shift(point.time),
+    }));
+    revealsRef.current = new Map(
+      [...revealsRef.current].map(([cell, expiresAt]) => [cell, shift(expiresAt)]),
+    );
+    const telemetry = telemetryRef.current;
+    telemetry.lastMeaningfulProgressAt = shift(telemetry.lastMeaningfulProgressAt);
+    telemetry.lastEchoAt =
+      telemetry.lastEchoAt === null ? null : shift(telemetry.lastEchoAt);
+    telemetry.movementHistory = telemetry.movementHistory.map((sample) => ({
+      ...sample,
+      time: shift(sample.time),
+    }));
+    telemetry.collisionHistory = telemetry.collisionHistory.map((collision) => ({
+      ...collision,
+      time: shift(collision.time),
+    }));
+    telemetry.distanceHistory = telemetry.distanceHistory.map((sample) => ({
+      ...sample,
+      time: shift(sample.time),
+    }));
+
+    pausedAtRef.current = 0;
+    lastFrameRef.current = now;
+    lastWallAnalysisRef.current = now;
+    lastTelemetryRef.current = now;
+    lastAgentCheckRef.current = now;
+    wallSchedulerRef.current.reset();
+    transitionTo("PLAYING");
+    if (!mutedRef.current) {
+      initializeAudio();
+      startAmbient();
+    }
+    window.setTimeout(() => canvasRef.current?.focus(), 0);
+  }, [initializeAudio, startAmbient, transitionTo]);
+
+  const restartGame = useCallback(() => {
+    initializeRun(performance.now());
+    transitionTo("PLAYING");
+  }, [initializeRun, transitionTo]);
+
+  const completeGame = useCallback(
+    (now: number) => {
+      if (gameStateRef.current !== "PLAYING") return;
+      wonAtRef.current = now;
+      pendingHintRef.current?.abort();
+      pendingHintRef.current = null;
+      keysRef.current.clear();
+      cancelGameplaySequence();
+      wallSchedulerRef.current.reset();
+      stopAmbient();
+      tone(392, 0.9, 0.055, "sine", 784);
+      setStats({
+        duration: now - startedAtRef.current,
+        echoes: telemetryRef.current.echoUses,
+        distance: telemetryRef.current.totalDistance,
+        hints: hintCountRef.current,
+      });
+      setGuideStatus("quiet");
+      transitionTo("VICTORY");
+    },
+    [cancelGameplaySequence, stopAmbient, tone, transitionTo],
+  );
 
   useEffect(() => {
     debugRef.current = debug;
@@ -649,7 +769,7 @@ export default function EchoGame() {
     mutedRef.current = muted;
     audioManagerRef.current?.setEnabled(!muted);
     if (muted) stopAmbient();
-    else if (phaseRef.current === "playing" && audioInitialized) startAmbient();
+    else if (gameStateRef.current === "PLAYING" && audioInitialized) startAmbient();
   }, [audioInitialized, muted, startAmbient, stopAmbient]);
 
   useEffect(() => {
@@ -673,10 +793,16 @@ export default function EchoGame() {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (phaseRef.current !== "playing") return;
       const target = event.target as HTMLElement | null;
       if (target?.matches("button, input, summary, select, textarea")) return;
       const key = event.key.toLowerCase();
+      if ((key === "escape" || key === "p") && !event.repeat) {
+        if (gameStateRef.current === "PLAYING") pauseGame();
+        else if (gameStateRef.current === "PAUSED") resumeGame();
+        event.preventDefault();
+        return;
+      }
+      if (gameStateRef.current !== "PLAYING") return;
       if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(key)) {
         event.preventDefault();
       }
@@ -693,7 +819,7 @@ export default function EchoGame() {
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleBlur);
     };
-  }, [emitEcho]);
+  }, [emitEcho, pauseGame, resumeGame]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -716,10 +842,12 @@ export default function EchoGame() {
       const scale = Math.min(width / COLS, height / ROWS);
       const offsetX = (width - COLS * scale) / 2;
       const offsetY = (height - ROWS * scale) / 2;
+      const timelineNow =
+        gameStateRef.current === "PAUSED" ? pausedAtRef.current : now;
       const delta = Math.min(0.035, Math.max(0, (now - lastFrameRef.current) / 1_000));
       lastFrameRef.current = now;
 
-      if (phaseRef.current === "playing") {
+      if (gameStateRef.current === "PLAYING") {
         let xInput = 0;
         let yInput = 0;
         if (keysRef.current.has("a") || keysRef.current.has("arrowleft")) xInput -= 1;
@@ -859,26 +987,14 @@ export default function EchoGame() {
 
         const exitDistance = Math.hypot(player.x - (EXIT.x + 0.5), player.y - (EXIT.y + 0.5));
         if (exitDistance < 0.38) {
-          wonAtRef.current = now;
-          pendingHintRef.current?.abort();
-          pendingHintRef.current = null;
-          keysRef.current.clear();
-          cancelGameplaySequence();
-          wallSchedulerRef.current.reset();
-          stopAmbient();
-          tone(392, 0.9, 0.055, "sine", 784);
-          setStats({
-            duration: now - startedAtRef.current,
-            echoes: telemetryRef.current.echoUses,
-            distance: telemetryRef.current.totalDistance,
-            hints: hintCountRef.current,
-          });
-          setGuideStatus("quiet");
-          setGamePhase("won");
+          completeGame(now);
         }
       }
 
-      const cooldown = Math.max(0, ECHO_COOLDOWN - (now - lastEchoRef.current));
+      const cooldown =
+        gameStateRef.current === "PLAYING" || gameStateRef.current === "PAUSED"
+          ? Math.max(0, ECHO_COOLDOWN - (timelineNow - lastEchoRef.current))
+          : 0;
       setCooldownLeft((previous) =>
         Math.abs(previous - cooldown) > 70 || cooldown === 0 ? cooldown : previous,
       );
@@ -893,12 +1009,18 @@ export default function EchoGame() {
       const activeRevealDuration = audioFirst
         ? AUDIO_FIRST_REVEAL_DURATION
         : REVEAL_DURATION;
-      pulsesRef.current = pulsesRef.current.filter((pulse) => now - pulse.startedAt <= ECHO_DURATION);
-      ripplesRef.current = ripplesRef.current.filter((ripple) => now - ripple.startedAt <= 430);
-      trailRef.current = trailRef.current.filter((point) => now - point.time <= 900);
+      pulsesRef.current = pulsesRef.current.filter(
+        (pulse) => timelineNow - pulse.startedAt <= ECHO_DURATION,
+      );
+      ripplesRef.current = ripplesRef.current.filter(
+        (ripple) => timelineNow - ripple.startedAt <= 430,
+      );
+      trailRef.current = trailRef.current.filter(
+        (point) => timelineNow - point.time <= 900,
+      );
 
       for (const pulse of blindTest ? [] : pulsesRef.current) {
-        const progress = Math.min(1, (now - pulse.startedAt) / ECHO_DURATION);
+        const progress = Math.min(1, (timelineNow - pulse.startedAt) / ECHO_DURATION);
         const easedProgress = reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2);
         const radius = easedProgress * ECHO_RADIUS;
         for (let y = 0; y < ROWS; y += 1) {
@@ -906,15 +1028,15 @@ export default function EchoGame() {
             if (MAZE[y][x] !== "1") continue;
             const distance = Math.hypot(x + 0.5 - pulse.x, y + 0.5 - pulse.y);
             if (Math.abs(distance - radius) < (reducedMotionRef.current ? ECHO_RADIUS : 0.62)) {
-              revealsRef.current.set(`${x},${y}`, now + activeRevealDuration);
+              revealsRef.current.set(`${x},${y}`, timelineNow + activeRevealDuration);
             }
           }
         }
       }
 
       const victoryReveal =
-        phaseRef.current === "won"
-          ? Math.min(7, 1.4 + ((now - wonAtRef.current) / 1_000) * 3.2)
+        gameStateRef.current === "VICTORY"
+          ? Math.min(7, 1.4 + ((timelineNow - wonAtRef.current) / 1_000) * 3.2)
           : 0;
 
       if (!blindTest) {
@@ -922,7 +1044,7 @@ export default function EchoGame() {
           for (let x = 0; x < COLS; x += 1) {
           if (MAZE[y][x] !== "1") continue;
           const distance = Math.hypot(x + 0.5 - player.x, y + 0.5 - player.y);
-          const remaining = (revealsRef.current.get(`${x},${y}`) ?? 0) - now;
+          const remaining = (revealsRef.current.get(`${x},${y}`) ?? 0) - timelineNow;
           let alpha = debugRef.current ? 0.42 : 0;
           const localRadius = audioFirst ? 0.74 : 1.28;
           const localStrength = audioFirst ? 0.18 : 0.36;
@@ -964,13 +1086,13 @@ export default function EchoGame() {
         );
       }
       for (const pulse of pulsesRef.current) {
-        const progress = Math.min(1, (now - pulse.startedAt) / ECHO_DURATION);
+        const progress = Math.min(1, (timelineNow - pulse.startedAt) / ECHO_DURATION);
         const radius = (reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2)) * ECHO_RADIUS;
         if (Math.abs(exitDistance - radius) < 0.72) {
           exitAlpha = audioFirst ? 0.2 : 0.8;
         }
       }
-      if (phaseRef.current === "won") exitAlpha = 1;
+      if (gameStateRef.current === "VICTORY") exitAlpha = 1;
       if (!blindTest && exitAlpha > 0) {
         const cx = offsetX + (EXIT.x + 0.5) * scale;
         const cy = offsetY + (EXIT.y + 0.5) * scale;
@@ -986,7 +1108,7 @@ export default function EchoGame() {
       }
 
       for (const trail of blindTest ? [] : trailRef.current) {
-        const age = (now - trail.time) / 900;
+        const age = (timelineNow - trail.time) / 900;
         context.beginPath();
         context.arc(
           offsetX + trail.x * scale,
@@ -1000,7 +1122,7 @@ export default function EchoGame() {
       }
 
       for (const pulse of blindTest ? [] : pulsesRef.current) {
-        const progress = Math.min(1, (now - pulse.startedAt) / ECHO_DURATION);
+        const progress = Math.min(1, (timelineNow - pulse.startedAt) / ECHO_DURATION);
         const easedProgress = reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2);
         const radius = easedProgress * ECHO_RADIUS * scale;
         context.beginPath();
@@ -1013,7 +1135,7 @@ export default function EchoGame() {
       }
 
       for (const ripple of blindTest ? [] : ripplesRef.current) {
-        const progress = Math.min(1, (now - ripple.startedAt) / 430);
+        const progress = Math.min(1, (timelineNow - ripple.startedAt) / 430);
         context.beginPath();
         context.arc(
           offsetX + ripple.x * scale,
@@ -1053,13 +1175,10 @@ export default function EchoGame() {
     };
   }, [
     canOccupy,
-    cancelGameplaySequence,
+    completeGame,
     playWallProximityPlan,
     registerCollision,
     requestHint,
-    setGamePhase,
-    stopAmbient,
-    tone,
   ]);
 
   useEffect(() => {
@@ -1071,6 +1190,7 @@ export default function EchoGame() {
   }, [cancelGameplaySequence, stopAmbient]);
 
   const touchMove = (direction: Direction, pressed: boolean) => {
+    if (pressed && gameStateRef.current !== "PLAYING") return;
     const key =
       direction === "north"
         ? "arrowup"
@@ -1157,7 +1277,7 @@ export default function EchoGame() {
             onPointerDown={() => canvasRef.current?.focus()}
           />
 
-          {phase === "playing" && showSpatialDebug && !blindNavigationTest && (
+          {gameState === "PLAYING" && showSpatialDebug && !blindNavigationTest && (
             <div className="spatial-audio-debug" aria-live="polite">
               <div className="spatial-debug-heading">
                 <span>Cardinal audio</span>
@@ -1187,10 +1307,23 @@ export default function EchoGame() {
             </div>
           )}
 
-          {phase === "intro" && (
+          {gameState === "MENU" && (
             <div className="screen-overlay intro-screen">
               <div className="intro-copy">
                 <p className="eyebrow">Find your way through the darkness</p>
+                <h2>Echo Steps</h2>
+                <p>Listen carefully. The maze will answer in sound.</p>
+                <button className="primary-button" type="button" onClick={startGame}>
+                  Begin <span aria-hidden="true">→</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {gameState === "TUTORIAL" && (
+            <div className="screen-overlay intro-screen">
+              <div className="intro-copy">
+                <p className="eyebrow">A short orientation</p>
                 <h2>Listen for the shape of the path.</h2>
                 <p>
                   You can barely see the maze around you. Sound-like pulses briefly reveal
@@ -1203,7 +1336,7 @@ export default function EchoGame() {
                 <p className="guide-note">
                   Echo Guide offers occasional hints only when you appear to be lost.
                 </p>
-                <button className="primary-button" type="button" onClick={resetGame}>
+                <button className="primary-button" type="button" onClick={startGame}>
                   Enter the maze <span aria-hidden="true">→</span>
                 </button>
                 <p className="disclaimer">
@@ -1214,7 +1347,25 @@ export default function EchoGame() {
             </div>
           )}
 
-          {phase === "won" && (
+          {gameState === "PAUSED" && (
+            <div className="screen-overlay pause-screen" role="dialog" aria-modal="true">
+              <div className="victory-copy">
+                <p className="eyebrow">Game paused</p>
+                <h2>The maze is holding still.</h2>
+                <p className="victory-lead">Movement, Echo, audio cues, and exploration time are paused.</p>
+                <div className="pause-actions">
+                  <button className="primary-button" type="button" onClick={resumeGame}>
+                    Resume <span aria-hidden="true">→</span>
+                  </button>
+                  <button className="text-button" type="button" onClick={restartGame}>
+                    Restart
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {gameState === "VICTORY" && (
             <div className="screen-overlay victory-screen" role="dialog" aria-modal="true">
               <div className="victory-copy">
                 <p className="eyebrow">The passage opens</p>
@@ -1226,7 +1377,7 @@ export default function EchoGame() {
                   <div><dt>Distance travelled</dt><dd>{Math.round(stats.distance)} steps</dd></div>
                   <div><dt>Guide hints</dt><dd>{stats.hints}</dd></div>
                 </dl>
-                <button className="primary-button" type="button" onClick={resetGame}>
+                <button className="primary-button" type="button" onClick={restartGame}>
                   Explore again <span aria-hidden="true">↻</span>
                 </button>
               </div>
@@ -1263,12 +1414,21 @@ export default function EchoGame() {
         <button
           type="button"
           className="echo-button"
-          disabled={phase !== "playing" || cooldownLeft > 0}
+          disabled={gameState !== "PLAYING" || cooldownLeft > 0}
           onClick={() => emitEcho()}
         >
           Echo <kbd>Space</kbd>
         </button>
-        <div className="hud-controls" aria-label="Movement controls">
+        <div className="hud-controls" aria-label="Game controls">
+          {(gameState === "PLAYING" || gameState === "PAUSED") && (
+            <button
+              className="text-button"
+              type="button"
+              onClick={gameState === "PAUSED" ? resumeGame : pauseGame}
+            >
+              {gameState === "PAUSED" ? "Resume" : "Pause"}
+            </button>
+          )}
           <span><kbd>WASD</kbd> Move</span>
           <span><kbd>SPACE</kbd> Echo</span>
         </div>
@@ -1316,6 +1476,7 @@ export default function EchoGame() {
                   <button
                     type="button"
                     key={`${family}-${direction}`}
+                    disabled={gameState !== "PLAYING"}
                     onClick={() => playIsolatedGameplayCue(family, direction)}
                   >
                     {family === "COLLISION" ? "Hit" : family === "ECHO" ? "Echo" : "Wall"}{" "}

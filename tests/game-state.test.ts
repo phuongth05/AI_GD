@@ -1,0 +1,23 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { canTransitionGameState, type GameState } from "../app/game-state.ts";
+
+test("supports the complete basic game loop", () => {
+  const route: GameState[] = ["MENU", "TUTORIAL", "PLAYING", "VICTORY", "PLAYING"];
+  for (let index = 1; index < route.length; index += 1) {
+    assert.equal(canTransitionGameState(route[index - 1], route[index]), true);
+  }
+});
+
+test("pause is reversible only from active play", () => {
+  assert.equal(canTransitionGameState("PLAYING", "PAUSED"), true);
+  assert.equal(canTransitionGameState("PAUSED", "PLAYING"), true);
+  assert.equal(canTransitionGameState("MENU", "PAUSED"), false);
+  assert.equal(canTransitionGameState("VICTORY", "PAUSED"), false);
+});
+
+test("blocks hidden gameplay transitions", () => {
+  assert.equal(canTransitionGameState("MENU", "PLAYING"), false);
+  assert.equal(canTransitionGameState("TUTORIAL", "VICTORY"), false);
+  assert.equal(canTransitionGameState("VICTORY", "TUTORIAL"), false);
+});

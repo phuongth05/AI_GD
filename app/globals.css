@@ -560,6 +560,18 @@ kbd {
   background: rgba(5, 10, 12, 0.76);
 }
 
+.pause-screen {
+  text-align: center;
+  background: rgba(5, 8, 11, 0.9);
+}
+
+.pause-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 26px;
+}
+
 .victory-copy {
   display: flex;
   flex-direction: column;
