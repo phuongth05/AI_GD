@@ -1,20 +1,19 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { AudioManager, type FacingDirection } from "./audio/AudioManager";
 import {
-  probeDirectionalObstacles,
-  selectInformativeObstacleProbes,
-  stabilizeObstacleProbes,
-  type ObstacleProbe,
-  type ObstacleProbeDirection,
-} from "./audio/DirectionalObstacleProbe";
+  AudioManager,
+  type FacingDirection,
+  type NavigationCueKind,
+  type NavigationSector,
+} from "./audio/AudioManager";
 import {
-  createEnvironmentalAudioPattern,
-  detectEnvironmentalStructure,
-  environmentalStructureLabel,
-  type EnvironmentalStructureContext,
-} from "./audio/EnvironmentalStructure";
+  NavigationPulseScheduler,
+  analyzeLocalGeometry,
+  type LocalGeometryState,
+  type NavigationAudioOutput,
+  type NavigationCuePlan,
+} from "./audio/NavigationAudioLanguage";
 import {
   COLS,
   EXIT,
@@ -58,12 +57,9 @@ const PLAYER_RADIUS = 0.22;
 const MOVE_SPEED = 2.85;
 const REVEAL_DURATION = 1_500;
 const AUDIO_FIRST_REVEAL_DURATION = 360;
-const OBSTACLE_PROBE_INTERVAL = 620;
-const OBSTACLE_PROBE_RANGE = 4.5;
-const STRUCTURE_CUE_INTERVAL = 1_850;
-const STRUCTURE_DETECT_INTERVAL = 160;
+const GEOMETRY_ANALYSIS_INTERVAL = 110;
 
-const INITIAL_STRUCTURE = detectEnvironmentalStructure(
+const INITIAL_GEOMETRY = analyzeLocalGeometry(
   { x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 },
   "east",
   isWall,
@@ -111,13 +107,11 @@ export default function EchoGame() {
   const lastEchoRef = useRef(-Infinity);
   const lastFrameRef = useRef(0);
   const lastTrailRef = useRef(0);
-  const lastObstacleProbeRef = useRef(-Infinity);
-  const previousObstacleProbesRef = useRef<ObstacleProbe[]>([]);
-  const previousObstacleDirectionsRef = useRef<ObstacleProbeDirection[]>([]);
-  const previousProbeFacingRef = useRef<Exclude<FacingDirection, "idle">>("east");
-  const structureContextRef = useRef<EnvironmentalStructureContext>(INITIAL_STRUCTURE);
-  const lastStructureDetectionRef = useRef(0);
-  const lastStructureCueRef = useRef(-Infinity);
+  const navigationSchedulerRef = useRef(new NavigationPulseScheduler());
+  const navigationTimersRef = useRef<number[]>([]);
+  const navigationSequenceRef = useRef(0);
+  const localGeometryRef = useRef<LocalGeometryState>(INITIAL_GEOMETRY);
+  const lastGeometryAnalysisRef = useRef(0);
   const lastTelemetryRef = useRef(0);
   const lastAgentCheckRef = useRef(0);
   const lastHintAtRef = useRef(0);
@@ -125,7 +119,6 @@ export default function EchoGame() {
   const wonAtRef = useRef(0);
   const previousBestDistanceRef = useRef(Infinity);
   const lastCollisionCueRef = useRef(-Infinity);
-  const lastProximityToneRef = useRef(-Infinity);
   const hintCountRef = useRef(0);
   const unsuccessfulHintsRef = useRef(0);
   const telemetryRef = useRef<Telemetry>(createTelemetry(0));
@@ -135,6 +128,7 @@ export default function EchoGame() {
   const mutedRef = useRef(false);
   const volumeRef = useRef(0.45);
   const audioNavigationModeRef = useRef<AudioNavigationMode>("visual-audio");
+  const blindNavigationRef = useRef(false);
   const audioManagerRef = useRef<AudioManager | null>(null);
 
   const [phase, setPhase] = useState<GamePhase>("intro");
@@ -153,9 +147,13 @@ export default function EchoGame() {
   const [audioNavigationMode, setAudioNavigationMode] =
     useState<AudioNavigationMode>("visual-audio");
   const [audioInitialized, setAudioInitialized] = useState(false);
-  const [detectedStructure, setDetectedStructure] = useState(
-    INITIAL_STRUCTURE.structure,
-  );
+  const [localGeometry, setLocalGeometry] =
+    useState<LocalGeometryState>(INITIAL_GEOMETRY);
+  const [audioOutput, setAudioOutput] =
+    useState<NavigationAudioOutput>("NONE");
+  const [audioSector, setAudioSector] = useState<NavigationSector>("NONE");
+  const [showSpatialDebug, setShowSpatialDebug] = useState(true);
+  const [blindNavigationTest, setBlindNavigationTest] = useState(false);
   const [audioDebug, setAudioDebug] = useState({
     x: SPAWN.x + 0.5,
     z: SPAWN.y + 0.5,
@@ -226,6 +224,88 @@ export default function EchoGame() {
     audioManagerRef.current?.stopAmbient();
   }, []);
 
+  const cancelNavigationSequence = useCallback((clearHud = true) => {
+    navigationSequenceRef.current += 1;
+    for (const timer of navigationTimersRef.current) window.clearTimeout(timer);
+    navigationTimersRef.current = [];
+    audioManagerRef.current?.cancelNavigationCues();
+    if (clearHud) {
+      setAudioOutput("NONE");
+      setAudioSector("NONE");
+    }
+  }, []);
+
+  const playNavigationPlan = useCallback(
+    (cuePlan: NavigationCuePlan) => {
+      cancelNavigationSequence(false);
+      if (mutedRef.current) {
+        setAudioOutput("NONE");
+        setAudioSector("NONE");
+        return;
+      }
+
+      const sequence = navigationSequenceRef.current;
+      for (const cue of cuePlan.events) {
+        const timer = window.setTimeout(() => {
+          if (navigationSequenceRef.current !== sequence) return;
+          audioManagerRef.current?.playNavigationCue({
+            kind: cue.kind,
+            sector: cue.sector,
+            distance: cue.distance,
+            emphasis: cue.emphasis,
+            lowReflection: cue.lowReflection,
+          });
+          setAudioOutput(cue.output);
+          setAudioSector(cue.sector);
+        }, cue.delayMs);
+        navigationTimersRef.current.push(timer);
+      }
+
+      const finishTimer = window.setTimeout(() => {
+        if (navigationSequenceRef.current !== sequence) return;
+        setAudioOutput("NONE");
+        setAudioSector("NONE");
+      }, cuePlan.durationMs + 45);
+      navigationTimersRef.current.push(finishTimer);
+    },
+    [cancelNavigationSequence],
+  );
+
+  const playIsolatedNavigationCue = useCallback(
+    (
+      kind: NavigationCueKind,
+      sector: Exclude<NavigationSector, "NONE">,
+    ) => {
+      mutedRef.current = false;
+      setMuted(false);
+      const manager = audioManagerRef.current;
+      if (!manager) return;
+      manager.setEnabled(true);
+      manager.setMasterVolume(volumeRef.current);
+      if (!initializeAudio()) return;
+      cancelNavigationSequence(false);
+      const output = `${sector}_${kind === "WALL" ? "WALL" : "OPEN"}` as Exclude<
+        NavigationAudioOutput,
+        "NONE"
+      >;
+      manager.playNavigationCue({
+        kind,
+        sector,
+        distance: kind === "WALL" ? 0.72 : 4.2,
+      });
+      setAudioOutput(output);
+      setAudioSector(sector);
+      const sequence = navigationSequenceRef.current;
+      const timer = window.setTimeout(() => {
+        if (navigationSequenceRef.current !== sequence) return;
+        setAudioOutput("NONE");
+        setAudioSector("NONE");
+      }, kind === "WALL" ? 150 : 315);
+      navigationTimersRef.current.push(timer);
+    },
+    [cancelNavigationSequence, initializeAudio],
+  );
+
   const handleAudioToggle = useCallback(() => {
     setMuted((current) => {
       const nextMuted = !current;
@@ -236,11 +316,12 @@ export default function EchoGame() {
         initializeAudio();
         if (phaseRef.current === "playing") manager?.startAmbient();
       } else {
+        cancelNavigationSequence();
         manager?.setEnabled(false);
       }
       return nextMuted;
     });
-  }, [initializeAudio]);
+  }, [cancelNavigationSequence, initializeAudio]);
 
   const handleAudioNavigationMode = useCallback(
     (nextMode: AudioNavigationMode) => {
@@ -258,27 +339,25 @@ export default function EchoGame() {
     [initializeAudio, startAmbient],
   );
 
+  const handleBlindNavigationTest = useCallback((enabled: boolean) => {
+    blindNavigationRef.current = enabled;
+    setBlindNavigationTest(enabled);
+    revealsRef.current.clear();
+    if (enabled) setShowSpatialDebug(false);
+    window.setTimeout(() => canvasRef.current?.focus(), 0);
+  }, []);
+
   const handleTestAudio = useCallback(() => {
-    mutedRef.current = false;
-    setMuted(false);
+    playIsolatedNavigationCue("OPENING", "FRONT");
     const manager = audioManagerRef.current;
-    if (!manager) return;
-    manager.setEnabled(true);
-    manager.setMasterVolume(volumeRef.current);
-    if (!initializeAudio()) return;
-    manager.updateListenerFromPlayer(
-      playerRef.current,
-      telemetryRef.current.movementDirection,
-    );
-    manager.testSpatialAudio();
     setAudioDebug({
       x: playerRef.current.x,
       z: playerRef.current.y,
       direction: telemetryRef.current.movementDirection,
-      facing: manager.currentFacingDirection,
-      spatializer: manager.spatializer,
+      facing: manager?.currentFacingDirection ?? "east",
+      spatializer: manager?.spatializer ?? "HRTF",
     });
-  }, [initializeAudio]);
+  }, [playIsolatedNavigationCue]);
 
   const canOccupy = useCallback((x: number, y: number): boolean => {
     const minX = Math.floor(x - PLAYER_RADIUS);
@@ -309,9 +388,11 @@ export default function EchoGame() {
         (collision) => now - collision.time < 30_000,
       );
       ripplesRef.current.push({ x: attemptedX, y: attemptedY, startedAt: now });
+      cancelNavigationSequence();
+      navigationSchedulerRef.current.suppressUntil(now + 220);
       tone(92, 0.09, 0.035, "triangle", 68);
     },
-    [tone],
+    [cancelNavigationSequence, tone],
   );
 
   const emitEcho = useCallback(
@@ -325,9 +406,13 @@ export default function EchoGame() {
       telemetryRef.current.echoUses += 1;
       telemetryRef.current.lastEchoAt = now;
       setCooldownLeft(ECHO_COOLDOWN);
+      cancelNavigationSequence();
+      navigationSchedulerRef.current.suppressUntil(
+        now + (reducedMotionRef.current ? 420 : 920),
+      );
       tone(165, reducedMotionRef.current ? 0.35 : 0.85, 0.06, "sine", 440);
     },
-    [tone],
+    [cancelNavigationSequence, tone],
   );
 
   const requestHint = useCallback(async (trigger: AgentTrigger, navigation: NavigationContext) => {
@@ -420,13 +505,10 @@ export default function EchoGame() {
     lastEchoRef.current = -Infinity;
     lastFrameRef.current = now;
     lastTrailRef.current = now;
-    lastObstacleProbeRef.current = -Infinity;
-    previousObstacleProbesRef.current = [];
-    previousObstacleDirectionsRef.current = [];
-    previousProbeFacingRef.current = "east";
-    structureContextRef.current = INITIAL_STRUCTURE;
-    lastStructureDetectionRef.current = now;
-    lastStructureCueRef.current = -Infinity;
+    cancelNavigationSequence();
+    navigationSchedulerRef.current.reset();
+    localGeometryRef.current = INITIAL_GEOMETRY;
+    lastGeometryAnalysisRef.current = now;
     lastTelemetryRef.current = now;
     lastAgentCheckRef.current = now;
     startedAtRef.current = now;
@@ -439,10 +521,12 @@ export default function EchoGame() {
     setGuideStatus("quiet");
     setDebugTrigger("No trigger yet");
     setCooldownLeft(0);
-    setDetectedStructure(INITIAL_STRUCTURE.structure);
+    setLocalGeometry(INITIAL_GEOMETRY);
+    setAudioOutput("NONE");
+    setAudioSector("NONE");
     setGamePhase("playing");
     initializeAudio();
-    audioManagerRef.current?.updateListenerFromPlayer(playerRef.current, "idle");
+    audioManagerRef.current?.updateListenerFromPlayer(playerRef.current, "east");
     setAudioDebug({
       x: playerRef.current.x,
       z: playerRef.current.y,
@@ -452,7 +536,7 @@ export default function EchoGame() {
     });
     startAmbient();
     window.setTimeout(() => canvasRef.current?.focus(), 0);
-  }, [initializeAudio, setGamePhase, startAmbient]);
+  }, [cancelNavigationSequence, initializeAudio, setGamePhase, startAmbient]);
 
   useEffect(() => {
     debugRef.current = debug;
@@ -563,9 +647,6 @@ export default function EchoGame() {
           if (travelled > 0.001 && now - lastTrailRef.current > 75) {
             trailRef.current.push({ x: oldX, y: oldY, time: now });
             lastTrailRef.current = now;
-            if (Math.floor(now / 420) !== Math.floor((now - delta * 1_000) / 420)) {
-              tone(92, 0.04, 0.005, "sine", 82);
-            }
           }
         } else {
           telemetryRef.current.movementDirection = "idle";
@@ -579,105 +660,25 @@ export default function EchoGame() {
         const audioManager = audioManagerRef.current;
         if (
           audioManager &&
-          now - lastStructureDetectionRef.current >= STRUCTURE_DETECT_INTERVAL
+          now - lastGeometryAnalysisRef.current >= GEOMETRY_ANALYSIS_INTERVAL
         ) {
-          const nextStructure = detectEnvironmentalStructure(
+          const geometry = analyzeLocalGeometry(
             player,
             audioManager.currentFacingDirection,
             isWall,
           );
-          const currentStructure = structureContextRef.current;
-          const changed =
-            nextStructure.structure !== currentStructure.structure ||
-            nextStructure.turnSide !== currentStructure.turnSide ||
-            nextStructure.cell.x !== currentStructure.cell.x ||
-            nextStructure.cell.y !== currentStructure.cell.y;
-          if (changed) {
-            structureContextRef.current = nextStructure;
-            setDetectedStructure(nextStructure.structure);
-            lastStructureCueRef.current = Math.min(
-              lastStructureCueRef.current,
-              now - STRUCTURE_CUE_INTERVAL + 480,
-            );
-          }
-          lastStructureDetectionRef.current = now;
-        }
-
-        let structureCuePlayed = false;
-        if (
-          audioManager &&
-          travelled > 0.001 &&
-          now - lastStructureCueRef.current >= STRUCTURE_CUE_INTERVAL
-        ) {
-          const pattern = createEnvironmentalAudioPattern(
-            structureContextRef.current,
-            player,
-            audioManager.currentFacingDirection,
+          localGeometryRef.current = geometry;
+          setLocalGeometry(geometry);
+          const decision = navigationSchedulerRef.current.next(
+            now,
+            geometry,
+            travelled > 0.001,
           );
-          pattern.forEach((cue) => audioManager.playSpatialCue(cue));
-          lastStructureCueRef.current = now;
-          lastObstacleProbeRef.current = now;
-          structureCuePlayed = true;
-        }
-
-        if (
-          travelled > 0.001 &&
-          !structureCuePlayed &&
-          now - lastStructureCueRef.current > 460 &&
-          now - lastObstacleProbeRef.current >= OBSTACLE_PROBE_INTERVAL
-        ) {
-          const manager = audioManagerRef.current;
-          if (manager) {
-            const facing = manager.currentFacingDirection;
-            if (facing !== previousProbeFacingRef.current) {
-              previousObstacleProbesRef.current = [];
-              previousObstacleDirectionsRef.current = [];
-              previousProbeFacingRef.current = facing;
-            }
-            const rawProbes = probeDirectionalObstacles(
-              player,
-              facing,
-              isWall,
-              OBSTACLE_PROBE_RANGE,
-            );
-            const probes = stabilizeObstacleProbes(
-              rawProbes,
-              previousObstacleProbesRef.current,
-            );
-            const informativeProbes = selectInformativeObstacleProbes(
-              probes,
-              2,
-              previousObstacleDirectionsRef.current,
-            );
-            previousObstacleProbesRef.current = probes;
-            previousObstacleDirectionsRef.current = informativeProbes.map(
-              (probe) => probe.direction,
-            );
-            informativeProbes.forEach((probe, index) => {
-              const strength = Math.max(
-                0,
-                Math.min(1, (probe.proximity - 0.18) / 0.82),
-              );
-              const frequency = 205 + 405 * strength;
-              manager.playSpatialCue({
-                position: {
-                  x: probe.hitPosition.x,
-                  y: 0,
-                  z: probe.hitPosition.y,
-                },
-                frequency,
-                endFrequency: frequency * (1.04 + strength * 0.04),
-                duration: 0.09 + strength * 0.04,
-                gain: 0.007 + Math.pow(strength, 1.25) * 0.04,
-                type: "sine",
-                delay: index * 0.12,
-                refDistance: 0.9,
-                maxDistance: OBSTACLE_PROBE_RANGE + 1,
-                rolloffFactor: 1.2,
-              });
-            });
+          if (decision.orientationChanged) cancelNavigationSequence();
+          if (decision.plan) {
+            playNavigationPlan(decision.plan);
           }
-          lastObstacleProbeRef.current = now;
+          lastGeometryAnalysisRef.current = now;
         }
 
         if (now - lastTelemetryRef.current > 500) {
@@ -706,10 +707,6 @@ export default function EchoGame() {
             previousBestDistanceRef.current = pathDistance;
             telemetry.lastMeaningfulProgressAt = now;
             unsuccessfulHintsRef.current = 0;
-          }
-          if (pathDistance <= 7 && now - lastProximityToneRef.current > 2_300) {
-            lastProximityToneRef.current = now;
-            tone(520 + (7 - pathDistance) * 25, 0.22, 0.018, "sine", 620);
           }
           const manager = audioManagerRef.current;
           setAudioDebug({
@@ -744,6 +741,8 @@ export default function EchoGame() {
           pendingHintRef.current?.abort();
           pendingHintRef.current = null;
           keysRef.current.clear();
+          cancelNavigationSequence();
+          navigationSchedulerRef.current.reset();
           stopAmbient();
           tone(392, 0.9, 0.055, "sine", 784);
           setStats({
@@ -768,6 +767,7 @@ export default function EchoGame() {
 
       const player = playerRef.current;
       const audioFirst = audioNavigationModeRef.current === "audio-first";
+      const blindTest = blindNavigationRef.current;
       const activeRevealDuration = audioFirst
         ? AUDIO_FIRST_REVEAL_DURATION
         : REVEAL_DURATION;
@@ -775,7 +775,7 @@ export default function EchoGame() {
       ripplesRef.current = ripplesRef.current.filter((ripple) => now - ripple.startedAt <= 430);
       trailRef.current = trailRef.current.filter((point) => now - point.time <= 900);
 
-      for (const pulse of pulsesRef.current) {
+      for (const pulse of blindTest ? [] : pulsesRef.current) {
         const progress = Math.min(1, (now - pulse.startedAt) / ECHO_DURATION);
         const easedProgress = reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2);
         const radius = easedProgress * ECHO_RADIUS;
@@ -795,8 +795,9 @@ export default function EchoGame() {
           ? Math.min(7, 1.4 + ((now - wonAtRef.current) / 1_000) * 3.2)
           : 0;
 
-      for (let y = 0; y < ROWS; y += 1) {
-        for (let x = 0; x < COLS; x += 1) {
+      if (!blindTest) {
+        for (let y = 0; y < ROWS; y += 1) {
+          for (let x = 0; x < COLS; x += 1) {
           if (MAZE[y][x] !== "1") continue;
           const distance = Math.hypot(x + 0.5 - player.x, y + 0.5 - player.y);
           const remaining = (revealsRef.current.get(`${x},${y}`) ?? 0) - now;
@@ -826,6 +827,7 @@ export default function EchoGame() {
             scale - inset * 2,
             scale - inset * 2,
           );
+          }
         }
       }
 
@@ -847,7 +849,7 @@ export default function EchoGame() {
         }
       }
       if (phaseRef.current === "won") exitAlpha = 1;
-      if (exitAlpha > 0) {
+      if (!blindTest && exitAlpha > 0) {
         const cx = offsetX + (EXIT.x + 0.5) * scale;
         const cy = offsetY + (EXIT.y + 0.5) * scale;
         context.strokeStyle = `rgba(184, 255, 231, ${exitAlpha})`;
@@ -861,7 +863,7 @@ export default function EchoGame() {
         context.fill();
       }
 
-      for (const trail of trailRef.current) {
+      for (const trail of blindTest ? [] : trailRef.current) {
         const age = (now - trail.time) / 900;
         context.beginPath();
         context.arc(
@@ -875,7 +877,7 @@ export default function EchoGame() {
         context.fill();
       }
 
-      for (const pulse of pulsesRef.current) {
+      for (const pulse of blindTest ? [] : pulsesRef.current) {
         const progress = Math.min(1, (now - pulse.startedAt) / ECHO_DURATION);
         const easedProgress = reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2);
         const radius = easedProgress * ECHO_RADIUS * scale;
@@ -888,7 +890,7 @@ export default function EchoGame() {
         context.stroke();
       }
 
-      for (const ripple of ripplesRef.current) {
+      for (const ripple of blindTest ? [] : ripplesRef.current) {
         const progress = Math.min(1, (now - ripple.startedAt) / 430);
         context.beginPath();
         context.arc(
@@ -927,14 +929,24 @@ export default function EchoGame() {
     return () => {
       if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
     };
-  }, [canOccupy, registerCollision, requestHint, setGamePhase, stopAmbient, tone]);
+  }, [
+    canOccupy,
+    cancelNavigationSequence,
+    playNavigationPlan,
+    registerCollision,
+    requestHint,
+    setGamePhase,
+    stopAmbient,
+    tone,
+  ]);
 
   useEffect(() => {
     return () => {
       pendingHintRef.current?.abort();
+      cancelNavigationSequence();
       stopAmbient();
     };
-  }, [stopAmbient]);
+  }, [cancelNavigationSequence, stopAmbient]);
 
   const touchMove = (direction: Direction, pressed: boolean) => {
     const key =
@@ -1023,10 +1035,29 @@ export default function EchoGame() {
             onPointerDown={() => canvasRef.current?.focus()}
           />
 
-          {phase === "playing" && (
-            <div className="structure-debug-overlay" aria-live="polite">
-              <span>Audio structure</span>
-              <strong>{environmentalStructureLabel(detectedStructure)}</strong>
+          {phase === "playing" && showSpatialDebug && !blindNavigationTest && (
+            <div className="spatial-audio-debug" aria-live="polite">
+              <div className="spatial-debug-heading">
+                <span>Spatial audio</span>
+                <strong>{localGeometry.geometryType.replace("_", " ")}</strong>
+              </div>
+              <dl>
+                <div><dt>Facing</dt><dd>{localGeometry.facing}</dd></div>
+                <div>
+                  <dt>Front</dt>
+                  <dd>{localGeometry.frontBlocked ? "wall" : "open"} · {localGeometry.frontDistance.toFixed(1)}</dd>
+                </div>
+                <div>
+                  <dt>Left</dt>
+                  <dd>{localGeometry.leftBlocked ? "wall" : "open"} · {localGeometry.leftDistance.toFixed(1)}</dd>
+                </div>
+                <div>
+                  <dt>Right</dt>
+                  <dd>{localGeometry.rightBlocked ? "wall" : "open"} · {localGeometry.rightDistance.toFixed(1)}</dd>
+                </div>
+                <div><dt>Output</dt><dd>{audioOutput.replace("_", " ")}</dd></div>
+                <div><dt>Sector</dt><dd>{audioSector}</dd></div>
+              </dl>
             </div>
           )}
 
@@ -1138,7 +1169,51 @@ export default function EchoGame() {
           <input type="checkbox" checked={debug} onChange={(event) => setDebug(event.target.checked)} />
           Debug visibility
         </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={showSpatialDebug}
+            onChange={(event) => setShowSpatialDebug(event.target.checked)}
+          />
+          Spatial audio debug HUD
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={blindNavigationTest}
+            onChange={(event) => handleBlindNavigationTest(event.target.checked)}
+          />
+          Blind Navigation Test
+        </label>
         <p>Agent trigger: {debugTrigger}</p>
+        <div className="isolated-audio-tests">
+          <strong>Isolated spatial tests</strong>
+          <p>One cue at a time. Headphones recommended.</p>
+          <span>Wall</span>
+          <div className="audio-test-grid">
+            {(["LEFT", "FRONT", "RIGHT"] as const).map((sector) => (
+              <button
+                type="button"
+                key={`wall-${sector}`}
+                onClick={() => playIsolatedNavigationCue("WALL", sector)}
+              >
+                {sector}
+              </button>
+            ))}
+          </div>
+          <span>Opening</span>
+          <div className="audio-test-grid">
+            {(["LEFT", "FRONT", "RIGHT"] as const).map((sector) => (
+              <button
+                type="button"
+                key={`opening-${sector}`}
+                onClick={() => playIsolatedNavigationCue("OPENING", sector)}
+              >
+                {sector}
+              </button>
+            ))}
+          </div>
+        </div>
         <div className="developer-audio-readout">
           <strong>Spatial audio</strong>
           <p>Audio initialized: {audioInitialized ? "true" : "false"}</p>

@@ -22,6 +22,53 @@ export interface SpatialCueOptions extends ToneSourceOptions {
   rolloffFactor?: number;
 }
 
+export type NavigationSector = "LEFT" | "FRONT" | "RIGHT" | "NONE";
+export type NavigationCueKind = "WALL" | "OPENING";
+
+export interface NavigationCueOptions {
+  kind: NavigationCueKind;
+  sector: Exclude<NavigationSector, "NONE">;
+  distance: number;
+  emphasis?: "primary" | "secondary";
+  lowReflection?: boolean;
+}
+
+export interface NavigationCueAcoustics {
+  frequency: number;
+  endFrequency: number;
+  duration: number;
+  gain: number;
+  type: OscillatorType;
+  pan: number;
+}
+
+/** Pure cue description used by the Web Audio graph and navigation tests. */
+export function getNavigationCueAcoustics(
+  options: NavigationCueOptions,
+): NavigationCueAcoustics {
+  const distance = Math.max(0.18, Math.min(6, options.distance));
+  const proximity = 1 - (distance - 0.18) / 5.82;
+  const secondaryScale = options.emphasis === "secondary" ? 0.58 : 1;
+  const isWall = options.kind === "WALL";
+  const frequency = isWall
+    ? options.lowReflection
+      ? 248
+      : 430 + proximity * 390
+    : 205 + proximity * 55;
+  return {
+    frequency,
+    endFrequency: isWall
+      ? frequency * (options.lowReflection ? 0.78 : 0.52)
+      : 348 + proximity * 42,
+    duration: isWall ? (options.lowReflection ? 0.068 : 0.078) : 0.235,
+    gain:
+      (isWall ? 0.045 + proximity * 0.035 : 0.052 + proximity * 0.008) *
+      secondaryScale,
+    type: isWall ? "triangle" : "sine",
+    pan: options.sector === "LEFT" ? -0.98 : options.sector === "RIGHT" ? 0.98 : 0,
+  };
+}
+
 interface ToneSource {
   oscillator: OscillatorNode;
   envelope: GainNode;
@@ -66,6 +113,8 @@ const DIRECTION_YAWS: Record<Exclude<FacingDirection, "idle">, number> = {
 export class AudioManager {
   private context: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private navigationGain: GainNode | null = null;
+  private navigationVoices = new Set<ToneSource>();
   private ambient: { oscillator: OscillatorNode; gain: GainNode } | null = null;
   private enabled = true;
   private masterVolume = 0.45;
@@ -113,10 +162,14 @@ export class AudioManager {
     if (!AudioContextClass) return false;
     const context = new AudioContextClass();
     const masterGain = context.createGain();
+    const navigationGain = context.createGain();
     masterGain.gain.value = this.enabled ? this.masterVolume : 0;
+    navigationGain.gain.value = 1;
+    navigationGain.connect(masterGain);
     masterGain.connect(context.destination);
     this.context = context;
     this.masterGain = masterGain;
+    this.navigationGain = navigationGain;
     this.applyListenerPose();
     if (context.state === "suspended") void context.resume();
     this.onInitialized?.();
@@ -239,6 +292,83 @@ export class AudioManager {
     return true;
   }
 
+  playNavigationCue(options: NavigationCueOptions): boolean {
+    if (!this.context || !this.navigationGain || !this.enabled) return false;
+    const acoustics = getNavigationCueAcoustics(options);
+    const source = this.createToneSource({
+      frequency: acoustics.frequency,
+      endFrequency: acoustics.endFrequency,
+      duration: acoustics.duration,
+      gain: acoustics.gain,
+      type: acoustics.type,
+    });
+    if (!source) return false;
+
+    let output: AudioNode = source.envelope;
+    if (typeof this.context.createPanner === "function") {
+      try {
+        const hrtf = this.context.createPanner() as LegacyPannerNode;
+        const forward = this.listenerForward;
+        const right = { x: -forward.z, z: forward.x };
+        const side = options.sector === "LEFT" ? -1 : options.sector === "RIGHT" ? 1 : 0;
+        const forwardAmount = options.sector === "FRONT" ? 1.35 : 0.55;
+        const sideAmount = side * 1.55;
+        const position = {
+          x: this.listenerPosition.x + forward.x * forwardAmount + right.x * sideAmount,
+          z: this.listenerPosition.z + forward.z * forwardAmount + right.z * sideAmount,
+        };
+        hrtf.panningModel = "HRTF";
+        hrtf.distanceModel = "inverse";
+        hrtf.refDistance = 1;
+        hrtf.maxDistance = 4;
+        hrtf.rolloffFactor = 0.12;
+        if (hrtf.positionX) {
+          hrtf.positionX.setValueAtTime(position.x, source.startAt);
+          hrtf.positionY.setValueAtTime(0, source.startAt);
+          hrtf.positionZ.setValueAtTime(position.z, source.startAt);
+        } else {
+          hrtf.setPosition?.(position.x, 0, position.z);
+        }
+        source.envelope.connect(hrtf);
+        output = hrtf;
+      } catch {
+        output = source.envelope;
+      }
+    }
+
+    if (typeof this.context.createStereoPanner === "function") {
+      const stereo = this.context.createStereoPanner();
+      stereo.pan.setValueAtTime(acoustics.pan, source.startAt);
+      output.connect(stereo);
+      output = stereo;
+    }
+
+    output.connect(this.navigationGain);
+    this.navigationVoices.add(source);
+    source.oscillator.addEventListener(
+      "ended",
+      () => this.navigationVoices.delete(source),
+      { once: true },
+    );
+    this.startToneSource(source);
+    return true;
+  }
+
+  cancelNavigationCues(fadeSeconds = 0.022): void {
+    if (!this.context) return;
+    const at = this.context.currentTime;
+    for (const voice of this.navigationVoices) {
+      voice.envelope.gain.cancelScheduledValues(at);
+      voice.envelope.gain.setTargetAtTime(0.0001, at, fadeSeconds);
+      try {
+        voice.oscillator.stop(at + fadeSeconds * 3);
+      } catch {
+        // The voice may already have ended between frames.
+      }
+    }
+    this.navigationVoices.clear();
+  }
+
   updateListenerFromPlayer(
     player: { x: number; y: number },
     direction: FacingDirection,
@@ -308,10 +438,12 @@ export class AudioManager {
   }
 
   dispose(): void {
+    this.cancelNavigationCues(0.005);
     this.stopAmbient();
     const context = this.context;
     this.context = null;
     this.masterGain = null;
+    this.navigationGain = null;
     if (context && context.state !== "closed") void context.close();
   }
 
