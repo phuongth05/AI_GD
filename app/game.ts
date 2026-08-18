@@ -1,3 +1,5 @@
+import type { RunStats } from "./run-stats";
+
 export const MAZE = [
   "1111111111111111111111111",
   "1000001000000010000000001",
@@ -58,6 +60,7 @@ export interface CollisionSample extends Point {
 }
 
 export interface Telemetry {
+  runStats: RunStats;
   playerPosition: Point;
   movementDirection: Direction | "idle";
   movementHistory: MovementSample[];

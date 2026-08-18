@@ -48,6 +48,15 @@ import {
   type Telemetry,
 } from "./game";
 import { canTransitionGameState, type GameState } from "./game-state";
+import {
+  createRunStats,
+  recordRunCellVisit,
+  recordRunDirection,
+  shiftRunStatsAfterPause,
+  updateRunStatsClock,
+  type RunMode,
+  type RunMovementDirection,
+} from "./run-stats";
 
 type PausePanel = "menu" | "audio-settings";
 type TutorialStep = 1 | 2 | 3 | 4;
@@ -88,9 +97,10 @@ const INITIAL_NEARBY_WALLS = detectNearbyWalls(
   isWall,
 );
 
-function createTelemetry(now: number): Telemetry {
+function createTelemetry(now: number, mode: RunMode = "VISUAL_AUDIO"): Telemetry {
   const initialPath = shortestPath(SPAWN).length - 1;
   return {
+    runStats: createRunStats(now, mode, `${SPAWN.x},${SPAWN.y}`),
     playerPosition: { x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 },
     movementDirection: "idle",
     movementHistory: [],
@@ -152,6 +162,10 @@ export default function EchoGame() {
   const hintCountRef = useRef(0);
   const unsuccessfulHintsRef = useRef(0);
   const telemetryRef = useRef<Telemetry>(createTelemetry(0));
+  const lastRunDirectionRef = useRef<RunMovementDirection>("idle");
+  const lastMeaningfulMovementAtRef = useRef(0);
+  const lastRunCellRef = useRef(`${SPAWN.x},${SPAWN.y}`);
+  const recentRunCellVisitsRef = useRef(new Map([[`${SPAWN.x},${SPAWN.y}`, 0]]));
   const pendingHintRef = useRef<AbortController | null>(null);
   const debugRef = useRef(false);
   const reducedMotionRef = useRef(false);
@@ -599,6 +613,13 @@ export default function EchoGame() {
     (nextMode: AudioNavigationMode) => {
       audioNavigationModeRef.current = nextMode;
       setAudioNavigationMode(nextMode);
+      if (
+        gameStateRef.current === "PLAYING" ||
+        gameStateRef.current === "PAUSED"
+      ) {
+        telemetryRef.current.runStats.mode =
+          nextMode === "audio-first" ? "AUDIO_FIRST" : "VISUAL_AUDIO";
+      }
       if (nextMode === "audio-first") {
         revealsRef.current.clear();
         if (
@@ -727,6 +748,7 @@ export default function EchoGame() {
       lastCollisionCueRef.current = now;
       const telemetry = telemetryRef.current;
       telemetry.wallCollisions += 1;
+      telemetry.runStats.collisionCount += 1;
       telemetry.collisionHistory.push({ x: attemptedX, y: attemptedY, time: now });
       telemetry.collisionHistory = telemetry.collisionHistory.filter(
         (collision) => now - collision.time < 30_000,
@@ -746,6 +768,7 @@ export default function EchoGame() {
       const player = playerRef.current;
       pulsesRef.current.push({ x: player.x, y: player.y, startedAt: now });
       telemetryRef.current.echoUses += 1;
+      telemetryRef.current.runStats.echoCount += 1;
       telemetryRef.current.lastEchoAt = now;
       setCooldownLeft(ECHO_COOLDOWN);
       const cell = worldToCell(player);
@@ -886,7 +909,13 @@ export default function EchoGame() {
     previousBestDistanceRef.current = shortestPath(SPAWN).length - 1;
     hintCountRef.current = 0;
     unsuccessfulHintsRef.current = 0;
-    telemetryRef.current = createTelemetry(now);
+    const runMode: RunMode =
+      audioNavigationModeRef.current === "audio-first" ? "AUDIO_FIRST" : "VISUAL_AUDIO";
+    telemetryRef.current = createTelemetry(now, runMode);
+    lastRunDirectionRef.current = "idle";
+    lastMeaningfulMovementAtRef.current = now;
+    lastRunCellRef.current = `${SPAWN.x},${SPAWN.y}`;
+    recentRunCellVisitsRef.current = new Map([[lastRunCellRef.current, now]]);
     setHint({ hint: "Listen to the space around you.", intent: "encouragement" });
     setGuideStatus("quiet");
     setDebugTrigger("No trigger yet");
@@ -949,6 +978,11 @@ export default function EchoGame() {
   const pauseGame = useCallback(() => {
     if (gameStateRef.current !== "PLAYING") return;
     pausedAtRef.current = performance.now();
+    updateRunStatsClock(
+      telemetryRef.current.runStats,
+      pausedAtRef.current,
+      lastMeaningfulMovementAtRef.current,
+    );
     setPausePanel("menu");
     keysRef.current.clear();
     pendingHintRef.current?.abort();
@@ -987,6 +1021,11 @@ export default function EchoGame() {
       Number.isFinite(timestamp) ? timestamp + pausedFor : timestamp;
 
     startedAtRef.current = shift(startedAtRef.current);
+    shiftRunStatsAfterPause(telemetryRef.current.runStats, pausedFor);
+    lastMeaningfulMovementAtRef.current = shift(lastMeaningfulMovementAtRef.current);
+    recentRunCellVisitsRef.current = new Map(
+      [...recentRunCellVisitsRef.current].map(([cell, visitedAt]) => [cell, shift(visitedAt)]),
+    );
     lastEchoRef.current = shift(lastEchoRef.current);
     lastTrailRef.current = shift(lastTrailRef.current);
     lastHintAtRef.current = shift(lastHintAtRef.current);
@@ -1073,12 +1112,17 @@ export default function EchoGame() {
       wallSchedulerRef.current.reset();
       stopAmbient();
       setCurrentCollision("NONE");
+      updateRunStatsClock(
+        telemetryRef.current.runStats,
+        now,
+        lastMeaningfulMovementAtRef.current,
+      );
       tone(392, 0.9, 0.045, "sine", 784);
       setStats({
-        duration: now - startedAtRef.current,
-        echoes: telemetryRef.current.echoUses,
-        collisions: telemetryRef.current.wallCollisions,
-        distance: telemetryRef.current.totalDistance,
+        duration: telemetryRef.current.runStats.elapsedTime,
+        echoes: telemetryRef.current.runStats.echoCount,
+        collisions: telemetryRef.current.runStats.collisionCount,
+        distance: telemetryRef.current.runStats.distanceTravelled,
       });
       setGuideStatus("quiet");
       transitionTo("VICTORY");
@@ -1283,6 +1327,15 @@ export default function EchoGame() {
                 : "north";
           travelled = Math.hypot(player.x - oldX, player.y - oldY);
           telemetryRef.current.totalDistance += travelled;
+          telemetryRef.current.runStats.distanceTravelled += travelled;
+          const movedMeaningfully = travelled > 0.001;
+          lastRunDirectionRef.current = recordRunDirection(
+            telemetryRef.current.runStats,
+            lastRunDirectionRef.current,
+            telemetryRef.current.movementDirection,
+            movedMeaningfully,
+          );
+          if (movedMeaningfully) lastMeaningfulMovementAtRef.current = now;
           if (travelled > 0.001 && now - lastTrailRef.current > 75) {
             trailRef.current.push({ x: oldX, y: oldY, time: now });
             lastTrailRef.current = now;
@@ -1290,6 +1343,23 @@ export default function EchoGame() {
         } else {
           telemetryRef.current.movementDirection = "idle";
         }
+
+        const runCell = worldToCell(player);
+        const runCellKey = `${runCell.x},${runCell.y}`;
+        if (runCellKey !== lastRunCellRef.current) {
+          recordRunCellVisit(
+            telemetryRef.current.runStats,
+            recentRunCellVisitsRef.current,
+            runCellKey,
+            now,
+          );
+          lastRunCellRef.current = runCellKey;
+        }
+        updateRunStatsClock(
+          telemetryRef.current.runStats,
+          now,
+          lastMeaningfulMovementAtRef.current,
+        );
 
         audioManagerRef.current?.updateListenerFromPlayer(
           player,
