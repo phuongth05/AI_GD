@@ -567,7 +567,9 @@ export default function EchoGame() {
           if (gameStateRef.current === "PLAYING") startAmbient();
         }
       }
-      window.setTimeout(() => canvasRef.current?.focus(), 0);
+      if (gameStateRef.current === "PLAYING") {
+        window.setTimeout(() => canvasRef.current?.focus(), 0);
+      }
     },
     [initializeAudio, startAmbient],
   );
@@ -1328,16 +1330,18 @@ export default function EchoGame() {
           const distance = Math.hypot(x + 0.5 - player.x, y + 0.5 - player.y);
           const remaining = (revealsRef.current.get(`${x},${y}`) ?? 0) - timelineNow;
           let alpha = debugRef.current ? 0.42 : 0;
-          const localRadius = audioFirst ? 0.74 : 1.28;
-          const localStrength = audioFirst ? 0.18 : 0.36;
-          if (distance < localRadius) {
-            alpha = Math.max(alpha, (localRadius - distance) * localStrength);
+          if (!audioFirst) {
+            const localRadius = 1.28;
+            const localStrength = 0.36;
+            if (distance < localRadius) {
+              alpha = Math.max(alpha, (localRadius - distance) * localStrength);
+            }
           }
           if (remaining > 0) {
             alpha = Math.max(
               alpha,
               audioFirst
-                ? 0.03 + (remaining / activeRevealDuration) * 0.13
+                ? 0.02 + (remaining / activeRevealDuration) * 0.08
                 : 0.12 + (remaining / activeRevealDuration) * 0.7,
             );
           }
@@ -1358,20 +1362,20 @@ export default function EchoGame() {
       }
 
       const exitDistance = Math.hypot(EXIT.x + 0.5 - player.x, EXIT.y + 0.5 - player.y);
-      let exitAlpha = debugRef.current ? 0.55 : 0;
-      if (exitDistance < 1.8) {
+      let exitAlpha = !audioFirst && debugRef.current ? 0.55 : 0;
+      if (!audioFirst && exitDistance < 1.8) {
         exitAlpha = Math.max(
           exitAlpha,
-          audioFirst
-            ? 0.08 + (1.8 - exitDistance) * 0.15
-            : 0.2 + (1.8 - exitDistance) * 0.4,
+          0.2 + (1.8 - exitDistance) * 0.4,
         );
       }
-      for (const pulse of pulsesRef.current) {
-        const progress = Math.min(1, (timelineNow - pulse.startedAt) / ECHO_DURATION);
-        const radius = (reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2)) * ECHO_RADIUS;
-        if (Math.abs(exitDistance - radius) < 0.72) {
-          exitAlpha = audioFirst ? 0.2 : 0.8;
+      if (!audioFirst) {
+        for (const pulse of pulsesRef.current) {
+          const progress = Math.min(1, (timelineNow - pulse.startedAt) / ECHO_DURATION);
+          const radius = (reducedMotionRef.current ? 1 : 1 - Math.pow(1 - progress, 2.2)) * ECHO_RADIUS;
+          if (Math.abs(exitDistance - radius) < 0.72) {
+            exitAlpha = 0.8;
+          }
         }
       }
       if (gameStateRef.current === "VICTORY") exitAlpha = 1;
@@ -1612,11 +1616,59 @@ export default function EchoGame() {
                 <p className="eyebrow">Navigate what you cannot see.</p>
                 <h2>ECHO STEPS</h2>
                 <p>Use sound and echo to find your way through the maze.</p>
+                <div
+                  className="game-mode-selector"
+                  role="group"
+                  aria-labelledby="game-mode-selector-label"
+                >
+                  <p className="game-mode-selector-label" id="game-mode-selector-label">
+                    Choose a gameplay mode
+                  </p>
+                  <div className="game-mode-options">
+                    <button
+                      className="game-mode-option"
+                      type="button"
+                      aria-pressed={audioNavigationMode === "visual-audio"}
+                      onClick={() => handleAudioNavigationMode("visual-audio")}
+                    >
+                      <strong>VISUAL + AUDIO</strong>
+                      <span>
+                        Echo reveals nearby walls visually while directional audio helps you
+                        navigate.
+                      </span>
+                    </button>
+                    <button
+                      className="game-mode-option"
+                      type="button"
+                      aria-pressed={audioNavigationMode === "audio-first"}
+                      aria-describedby={
+                        audioNavigationMode === "audio-first"
+                          ? "audio-first-menu-recommendation"
+                          : undefined
+                      }
+                      onClick={() => handleAudioNavigationMode("audio-first")}
+                    >
+                      <strong>AUDIO FIRST</strong>
+                      <span>
+                        Navigate primarily through sound. Visual maze information is heavily
+                        reduced.
+                      </span>
+                    </button>
+                  </div>
+                </div>
                 <div className="control-list menu-control-list" aria-label="Game controls">
                   <div><kbd>WASD / Arrow Keys</kbd><span>Move</span></div>
                   <div><kbd>SPACE</kbd><span>Echo</span></div>
                 </div>
-                <p className="headphone-recommendation">Headphones strongly recommended</p>
+                {audioNavigationMode === "audio-first" && (
+                  <p
+                    className="headphone-recommendation"
+                    id="audio-first-menu-recommendation"
+                    role="status"
+                  >
+                    Headphones recommended
+                  </p>
+                )}
                 <div className="menu-actions">
                   <button className="primary-button" type="button" onClick={startGame}>
                     START <span aria-hidden="true">→</span>

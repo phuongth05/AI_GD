@@ -770,6 +770,62 @@ kbd {
   grid-template-columns: minmax(140px, 175px) 1fr;
 }
 
+.game-mode-selector {
+  width: min(620px, 100%);
+  margin: 24px 0 4px;
+}
+
+.game-mode-selector-label {
+  margin: 0 0 10px;
+  color: #82979a;
+  font-size: 0.66rem;
+  font-weight: 650;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.game-mode-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.game-mode-option {
+  min-height: 108px;
+  padding: 15px 16px;
+  border: 1px solid rgba(151, 181, 185, 0.2);
+  background: rgba(7, 12, 15, 0.72);
+  color: #9daeb0;
+  cursor: pointer;
+  text-align: left;
+  transition: background 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+
+.game-mode-option:hover {
+  border-color: rgba(150, 238, 244, 0.4);
+  background: rgba(150, 238, 244, 0.055);
+}
+
+.game-mode-option[aria-pressed="true"] {
+  border-color: rgba(174, 244, 249, 0.66);
+  background: rgba(150, 238, 244, 0.1);
+  color: var(--cyan-bright);
+}
+
+.game-mode-option strong {
+  display: block;
+  font-size: 0.76rem;
+  letter-spacing: 0.08em;
+}
+
+.game-mode-option span {
+  display: block;
+  margin-top: 8px;
+  color: #91a5a8;
+  font-size: 0.76rem;
+  line-height: 1.5;
+}
+
 .headphone-recommendation {
   margin: 0 0 24px;
   color: #87cbd1;
@@ -1377,6 +1433,14 @@ kbd {
     padding: 24px 20px;
     place-items: start center;
     overflow: auto;
+  }
+
+  .game-mode-options {
+    grid-template-columns: 1fr;
+  }
+
+  .game-mode-option {
+    min-height: 0;
   }
 
   .intro-copy h2,
