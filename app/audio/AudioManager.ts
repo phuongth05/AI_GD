@@ -22,18 +22,18 @@ export interface SpatialCueOptions extends ToneSourceOptions {
   rolloffFactor?: number;
 }
 
-export type NavigationSector = "LEFT" | "FRONT" | "RIGHT" | "NONE";
-export type NavigationCueKind = "WALL" | "OPENING";
+export type CardinalDirection = "NORTH" | "SOUTH" | "WEST" | "EAST";
+export type GameplayCueFamily = "WALL" | "COLLISION" | "ECHO";
+export type GameplayAudioPriority = GameplayCueFamily | "NONE";
 
-export interface NavigationCueOptions {
-  kind: NavigationCueKind;
-  sector: Exclude<NavigationSector, "NONE">;
-  distance: number;
-  emphasis?: "primary" | "secondary";
-  lowReflection?: boolean;
+export interface GameplayCueOptions {
+  family: GameplayCueFamily;
+  direction: CardinalDirection;
+  distance?: number;
+  intensity?: number;
 }
 
-export interface NavigationCueAcoustics {
+export interface GameplayCueAcoustics {
   frequency: number;
   endFrequency: number;
   duration: number;
@@ -42,30 +42,35 @@ export interface NavigationCueAcoustics {
   pan: number;
 }
 
-/** Pure cue description used by the Web Audio graph and navigation tests. */
-export function getNavigationCueAcoustics(
-  options: NavigationCueOptions,
-): NavigationCueAcoustics {
-  const distance = Math.max(0.18, Math.min(6, options.distance));
-  const proximity = 1 - (distance - 0.18) / 5.82;
-  const secondaryScale = options.emphasis === "secondary" ? 0.58 : 1;
-  const isWall = options.kind === "WALL";
-  const frequency = isWall
-    ? options.lowReflection
-      ? 248
-      : 430 + proximity * 390
-    : 205 + proximity * 55;
+/** Deterministic cardinal grammar shared by runtime audio and tests. */
+export function getGameplayCueAcoustics(
+  options: GameplayCueOptions,
+): GameplayCueAcoustics {
+  const directionFrequency = {
+    WALL: { NORTH: 720, SOUTH: 190, WEST: 390, EAST: 390 },
+    COLLISION: { NORTH: 620, SOUTH: 105, WEST: 210, EAST: 210 },
+    ECHO: { NORTH: 1_080, SOUTH: 245, WEST: 560, EAST: 560 },
+  } satisfies Record<GameplayCueFamily, Record<CardinalDirection, number>>;
+  const frequency = directionFrequency[options.family][options.direction];
+  const closeness = Math.max(0, Math.min(1, (0.68 - (options.distance ?? 0.45)) / 0.46));
+  const intensity = Math.max(0.25, Math.min(1, options.intensity ?? 1));
   return {
     frequency,
-    endFrequency: isWall
-      ? frequency * (options.lowReflection ? 0.78 : 0.52)
-      : 348 + proximity * 42,
-    duration: isWall ? (options.lowReflection ? 0.068 : 0.078) : 0.235,
+    endFrequency:
+      options.family === "WALL"
+        ? frequency * 0.82
+        : options.family === "COLLISION"
+          ? frequency * 0.42
+          : frequency * 1.08,
+    duration: options.family === "WALL" ? 0.062 : options.family === "COLLISION" ? 0.075 : 0.34,
     gain:
-      (isWall ? 0.045 + proximity * 0.035 : 0.052 + proximity * 0.008) *
-      secondaryScale,
-    type: isWall ? "triangle" : "sine",
-    pan: options.sector === "LEFT" ? -0.98 : options.sector === "RIGHT" ? 0.98 : 0,
+      (options.family === "WALL"
+        ? 0.009 + closeness * 0.012
+        : options.family === "COLLISION"
+          ? 0.09
+          : 0.105) * intensity,
+    type: options.family === "COLLISION" ? "square" : "sine",
+    pan: options.direction === "WEST" ? -0.98 : options.direction === "EAST" ? 0.98 : 0,
   };
 }
 
@@ -118,6 +123,7 @@ export class AudioManager {
   private ambient: { oscillator: OscillatorNode; gain: GainNode } | null = null;
   private enabled = true;
   private masterVolume = 0.45;
+  private gameplayPriority: GameplayAudioPriority = "NONE";
   private facing: Exclude<FacingDirection, "idle"> = "east";
   private listenerYaw = 0;
   private listenerForward = { x: 1, z: 0 };
@@ -194,6 +200,22 @@ export class AudioManager {
       this.masterVolume,
       this.context.currentTime,
       0.025,
+    );
+  }
+
+  setGameplayPriority(priority: GameplayAudioPriority): void {
+    this.gameplayPriority = priority;
+    if (!this.context || !this.ambient) return;
+    const ambientLevel =
+      priority === "COLLISION" || priority === "ECHO"
+        ? 0.0015
+        : priority === "WALL"
+          ? 0.0035
+          : 0.006;
+    this.ambient.gain.gain.setTargetAtTime(
+      ambientLevel,
+      this.context.currentTime,
+      0.035,
     );
   }
 
@@ -292,9 +314,9 @@ export class AudioManager {
     return true;
   }
 
-  playNavigationCue(options: NavigationCueOptions): boolean {
+  playGameplayCue(options: GameplayCueOptions): boolean {
     if (!this.context || !this.navigationGain || !this.enabled) return false;
-    const acoustics = getNavigationCueAcoustics(options);
+    const acoustics = getGameplayCueAcoustics(options);
     const source = this.createToneSource({
       frequency: acoustics.frequency,
       endFrequency: acoustics.endFrequency,
@@ -305,37 +327,6 @@ export class AudioManager {
     if (!source) return false;
 
     let output: AudioNode = source.envelope;
-    if (typeof this.context.createPanner === "function") {
-      try {
-        const hrtf = this.context.createPanner() as LegacyPannerNode;
-        const forward = this.listenerForward;
-        const right = { x: -forward.z, z: forward.x };
-        const side = options.sector === "LEFT" ? -1 : options.sector === "RIGHT" ? 1 : 0;
-        const forwardAmount = options.sector === "FRONT" ? 1.35 : 0.55;
-        const sideAmount = side * 1.55;
-        const position = {
-          x: this.listenerPosition.x + forward.x * forwardAmount + right.x * sideAmount,
-          z: this.listenerPosition.z + forward.z * forwardAmount + right.z * sideAmount,
-        };
-        hrtf.panningModel = "HRTF";
-        hrtf.distanceModel = "inverse";
-        hrtf.refDistance = 1;
-        hrtf.maxDistance = 4;
-        hrtf.rolloffFactor = 0.12;
-        if (hrtf.positionX) {
-          hrtf.positionX.setValueAtTime(position.x, source.startAt);
-          hrtf.positionY.setValueAtTime(0, source.startAt);
-          hrtf.positionZ.setValueAtTime(position.z, source.startAt);
-        } else {
-          hrtf.setPosition?.(position.x, 0, position.z);
-        }
-        source.envelope.connect(hrtf);
-        output = hrtf;
-      } catch {
-        output = source.envelope;
-      }
-    }
-
     if (typeof this.context.createStereoPanner === "function") {
       const stereo = this.context.createStereoPanner();
       stereo.pan.setValueAtTime(acoustics.pan, source.startAt);
@@ -354,7 +345,7 @@ export class AudioManager {
     return true;
   }
 
-  cancelNavigationCues(fadeSeconds = 0.022): void {
+  cancelGameplayCues(fadeSeconds = 0.022): void {
     if (!this.context) return;
     const at = this.context.currentTime;
     for (const voice of this.navigationVoices) {
@@ -425,7 +416,12 @@ export class AudioManager {
     const gain = this.context.createGain();
     oscillator.type = "sine";
     oscillator.frequency.value = 54;
-    gain.gain.value = 0.006;
+    gain.gain.value =
+      this.gameplayPriority === "COLLISION" || this.gameplayPriority === "ECHO"
+        ? 0.0015
+        : this.gameplayPriority === "WALL"
+          ? 0.0035
+          : 0.006;
     oscillator.connect(gain).connect(this.masterGain);
     oscillator.start();
     this.ambient = { oscillator, gain };
@@ -438,7 +434,7 @@ export class AudioManager {
   }
 
   dispose(): void {
-    this.cancelNavigationCues(0.005);
+    this.cancelGameplayCues(0.005);
     this.stopAmbient();
     const context = this.context;
     this.context = null;

@@ -752,7 +752,7 @@ kbd {
 }
 
 .isolated-audio-tests > strong,
-.isolated-audio-tests > span {
+.audio-test-family > span {
   display: block;
   color: #9ab3b6;
   font-weight: 620;
@@ -760,7 +760,7 @@ kbd {
   text-transform: uppercase;
 }
 
-.isolated-audio-tests > span {
+.audio-test-family > span {
   margin-top: 8px;
   color: #718489;
   font-size: 0.58rem;
@@ -768,9 +768,13 @@ kbd {
 
 .audio-test-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 5px;
   margin-top: 4px;
+}
+
+.audio-test-family + .audio-test-family {
+  margin-top: 8px;
 }
 
 .audio-test-grid button {

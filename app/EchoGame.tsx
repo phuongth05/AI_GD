@@ -4,16 +4,18 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from "re
 import {
   AudioManager,
   type FacingDirection,
-  type NavigationCueKind,
-  type NavigationSector,
+  type CardinalDirection,
+  type GameplayCueFamily,
 } from "./audio/AudioManager";
 import {
-  NavigationPulseScheduler,
-  analyzeLocalGeometry,
-  type LocalGeometryState,
-  type NavigationAudioOutput,
-  type NavigationCuePlan,
-} from "./audio/NavigationAudioLanguage";
+  WallProximityScheduler,
+  ECHO_STEP_INTERVAL_MS,
+  createEchoBreadcrumb,
+  detectNearbyWalls,
+  type AudioPriority,
+  type NearbyWalls,
+  type WallProximityPlan,
+} from "./audio/CardinalAudioNavigation";
 import {
   COLS,
   EXIT,
@@ -57,11 +59,11 @@ const PLAYER_RADIUS = 0.22;
 const MOVE_SPEED = 2.85;
 const REVEAL_DURATION = 1_500;
 const AUDIO_FIRST_REVEAL_DURATION = 360;
-const GEOMETRY_ANALYSIS_INTERVAL = 110;
+const WALL_ANALYSIS_INTERVAL = 110;
+const COLLISION_AUDIO_COOLDOWN = 320;
 
-const INITIAL_GEOMETRY = analyzeLocalGeometry(
+const INITIAL_NEARBY_WALLS = detectNearbyWalls(
   { x: SPAWN.x + 0.5, y: SPAWN.y + 0.5 },
-  "east",
   isWall,
 );
 
@@ -107,11 +109,16 @@ export default function EchoGame() {
   const lastEchoRef = useRef(-Infinity);
   const lastFrameRef = useRef(0);
   const lastTrailRef = useRef(0);
-  const navigationSchedulerRef = useRef(new NavigationPulseScheduler());
+  const wallSchedulerRef = useRef(new WallProximityScheduler());
   const navigationTimersRef = useRef<number[]>([]);
   const navigationSequenceRef = useRef(0);
-  const localGeometryRef = useRef<LocalGeometryState>(INITIAL_GEOMETRY);
-  const lastGeometryAnalysisRef = useRef(0);
+  const nearbyWallsRef = useRef<NearbyWalls>(INITIAL_NEARBY_WALLS);
+  const lastWallAnalysisRef = useRef(0);
+  const wallSuppressedUntilRef = useRef(-Infinity);
+  const audioPriorityRef = useRef<{ priority: AudioPriority; until: number }>({
+    priority: "NONE",
+    until: -Infinity,
+  });
   const lastTelemetryRef = useRef(0);
   const lastAgentCheckRef = useRef(0);
   const lastHintAtRef = useRef(0);
@@ -147,11 +154,17 @@ export default function EchoGame() {
   const [audioNavigationMode, setAudioNavigationMode] =
     useState<AudioNavigationMode>("visual-audio");
   const [audioInitialized, setAudioInitialized] = useState(false);
-  const [localGeometry, setLocalGeometry] =
-    useState<LocalGeometryState>(INITIAL_GEOMETRY);
-  const [audioOutput, setAudioOutput] =
-    useState<NavigationAudioOutput>("NONE");
-  const [audioSector, setAudioSector] = useState<NavigationSector>("NONE");
+  const [nearbyWalls, setNearbyWalls] = useState<NearbyWalls>(INITIAL_NEARBY_WALLS);
+  const [playerCell, setPlayerCell] = useState(SPAWN);
+  const [currentCollision, setCurrentCollision] =
+    useState<CardinalDirection | "NONE">("NONE");
+  const [shortestPathLength, setShortestPathLength] = useState(
+    Math.max(0, shortestPath(SPAWN).length - 1),
+  );
+  const [echoNextDirection, setEchoNextDirection] =
+    useState<CardinalDirection | "NONE">("NONE");
+  const [audioPriority, setAudioPriority] = useState<AudioPriority>("NONE");
+  const [audioOutput, setAudioOutput] = useState("NONE");
   const [showSpatialDebug, setShowSpatialDebug] = useState(true);
   const [blindNavigationTest, setBlindNavigationTest] = useState(false);
   const [audioDebug, setAudioDebug] = useState({
@@ -224,58 +237,97 @@ export default function EchoGame() {
     audioManagerRef.current?.stopAmbient();
   }, []);
 
-  const cancelNavigationSequence = useCallback((clearHud = true) => {
+  const cancelGameplaySequence = useCallback((clearHud = true) => {
     navigationSequenceRef.current += 1;
     for (const timer of navigationTimersRef.current) window.clearTimeout(timer);
     navigationTimersRef.current = [];
-    audioManagerRef.current?.cancelNavigationCues();
+    audioManagerRef.current?.cancelGameplayCues();
     if (clearHud) {
+      audioPriorityRef.current = { priority: "NONE", until: -Infinity };
+      setAudioPriority("NONE");
       setAudioOutput("NONE");
-      setAudioSector("NONE");
     }
   }, []);
 
-  const playNavigationPlan = useCallback(
-    (cuePlan: NavigationCuePlan) => {
-      cancelNavigationSequence(false);
+  const playWallProximityPlan = useCallback(
+    (cuePlan: WallProximityPlan, now: number) => {
+      cancelGameplaySequence(false);
       if (mutedRef.current) {
+        setAudioPriority("NONE");
         setAudioOutput("NONE");
-        setAudioSector("NONE");
         return;
       }
 
+      audioPriorityRef.current = { priority: "WALL", until: now + cuePlan.durationMs };
+      setAudioPriority("WALL");
       const sequence = navigationSequenceRef.current;
       for (const cue of cuePlan.events) {
         const timer = window.setTimeout(() => {
           if (navigationSequenceRef.current !== sequence) return;
-          audioManagerRef.current?.playNavigationCue({
-            kind: cue.kind,
-            sector: cue.sector,
+          audioManagerRef.current?.playGameplayCue({
+            family: "WALL",
+            direction: cue.direction,
             distance: cue.distance,
-            emphasis: cue.emphasis,
-            lowReflection: cue.lowReflection,
           });
-          setAudioOutput(cue.output);
-          setAudioSector(cue.sector);
+          setAudioOutput(`WALL_${cue.direction}`);
         }, cue.delayMs);
         navigationTimersRef.current.push(timer);
       }
 
       const finishTimer = window.setTimeout(() => {
         if (navigationSequenceRef.current !== sequence) return;
+        audioPriorityRef.current = { priority: "NONE", until: -Infinity };
+        setAudioPriority("NONE");
         setAudioOutput("NONE");
-        setAudioSector("NONE");
       }, cuePlan.durationMs + 45);
       navigationTimersRef.current.push(finishTimer);
     },
-    [cancelNavigationSequence],
+    [cancelGameplaySequence],
   );
 
-  const playIsolatedNavigationCue = useCallback(
-    (
-      kind: NavigationCueKind,
-      sector: Exclude<NavigationSector, "NONE">,
-    ) => {
+  const playEchoRoute = useCallback(
+    (directions: CardinalDirection[], now: number, startDelayMs = 0) => {
+      cancelGameplaySequence(false);
+      if (mutedRef.current || directions.length === 0) {
+        setAudioPriority("NONE");
+        setAudioOutput("NONE");
+        return;
+      }
+
+      const durationMs =
+        startDelayMs + (directions.length - 1) * ECHO_STEP_INTERVAL_MS + 340;
+      wallSuppressedUntilRef.current = Math.max(
+        wallSuppressedUntilRef.current,
+        now + durationMs + 900,
+      );
+      audioPriorityRef.current = { priority: "ECHO", until: now + durationMs };
+      setAudioPriority("ECHO");
+      const sequence = navigationSequenceRef.current;
+      directions.forEach((direction, index) => {
+        const timer = window.setTimeout(() => {
+          if (navigationSequenceRef.current !== sequence) return;
+          audioManagerRef.current?.playGameplayCue({
+            family: "ECHO",
+            direction,
+            intensity: Math.max(0.55, 1 - index * 0.12),
+          });
+          setAudioOutput(`ECHO_${direction}`);
+        }, startDelayMs + index * ECHO_STEP_INTERVAL_MS);
+        navigationTimersRef.current.push(timer);
+      });
+      const finishTimer = window.setTimeout(() => {
+        if (navigationSequenceRef.current !== sequence) return;
+        audioPriorityRef.current = { priority: "NONE", until: -Infinity };
+        setAudioPriority("NONE");
+        setAudioOutput("NONE");
+      }, durationMs + 35);
+      navigationTimersRef.current.push(finishTimer);
+    },
+    [cancelGameplaySequence],
+  );
+
+  const playIsolatedGameplayCue = useCallback(
+    (family: GameplayCueFamily, direction: CardinalDirection) => {
       mutedRef.current = false;
       setMuted(false);
       const manager = audioManagerRef.current;
@@ -283,27 +335,29 @@ export default function EchoGame() {
       manager.setEnabled(true);
       manager.setMasterVolume(volumeRef.current);
       if (!initializeAudio()) return;
-      cancelNavigationSequence(false);
-      const output = `${sector}_${kind === "WALL" ? "WALL" : "OPEN"}` as Exclude<
-        NavigationAudioOutput,
-        "NONE"
-      >;
-      manager.playNavigationCue({
-        kind,
-        sector,
-        distance: kind === "WALL" ? 0.72 : 4.2,
+      cancelGameplaySequence(false);
+      const priority: AudioPriority = family === "COLLISION" ? "COLLISION" : family;
+      manager.playGameplayCue({
+        family,
+        direction,
+        distance: family === "WALL" ? 0.42 : undefined,
       });
-      setAudioOutput(output);
-      setAudioSector(sector);
+      audioPriorityRef.current = { priority, until: performance.now() + 420 };
+      setAudioPriority(priority);
+      setAudioOutput(`${family}_${direction}`);
+      setCurrentCollision(family === "COLLISION" ? direction : "NONE");
+      if (family === "ECHO") setEchoNextDirection(direction);
       const sequence = navigationSequenceRef.current;
       const timer = window.setTimeout(() => {
         if (navigationSequenceRef.current !== sequence) return;
+        audioPriorityRef.current = { priority: "NONE", until: -Infinity };
+        setAudioPriority("NONE");
         setAudioOutput("NONE");
-        setAudioSector("NONE");
-      }, kind === "WALL" ? 150 : 315);
+        setCurrentCollision("NONE");
+      }, family === "ECHO" ? 420 : 180);
       navigationTimersRef.current.push(timer);
     },
-    [cancelNavigationSequence, initializeAudio],
+    [cancelGameplaySequence, initializeAudio],
   );
 
   const handleAudioToggle = useCallback(() => {
@@ -316,12 +370,12 @@ export default function EchoGame() {
         initializeAudio();
         if (phaseRef.current === "playing") manager?.startAmbient();
       } else {
-        cancelNavigationSequence();
+        cancelGameplaySequence();
         manager?.setEnabled(false);
       }
       return nextMuted;
     });
-  }, [cancelNavigationSequence, initializeAudio]);
+  }, [cancelGameplaySequence, initializeAudio]);
 
   const handleAudioNavigationMode = useCallback(
     (nextMode: AudioNavigationMode) => {
@@ -348,7 +402,7 @@ export default function EchoGame() {
   }, []);
 
   const handleTestAudio = useCallback(() => {
-    playIsolatedNavigationCue("OPENING", "FRONT");
+    playIsolatedGameplayCue("ECHO", "EAST");
     const manager = audioManagerRef.current;
     setAudioDebug({
       x: playerRef.current.x,
@@ -357,7 +411,7 @@ export default function EchoGame() {
       facing: manager?.currentFacingDirection ?? "east",
       spatializer: manager?.spatializer ?? "HRTF",
     });
-  }, [playIsolatedNavigationCue]);
+  }, [playIsolatedGameplayCue]);
 
   const canOccupy = useCallback((x: number, y: number): boolean => {
     const minX = Math.floor(x - PLAYER_RADIUS);
@@ -378,8 +432,13 @@ export default function EchoGame() {
   }, []);
 
   const registerCollision = useCallback(
-    (now: number, attemptedX: number, attemptedY: number) => {
-      if (now - lastCollisionCueRef.current < 180) return;
+    (
+      now: number,
+      attemptedX: number,
+      attemptedY: number,
+      direction: CardinalDirection,
+    ) => {
+      if (now - lastCollisionCueRef.current < COLLISION_AUDIO_COOLDOWN) return;
       lastCollisionCueRef.current = now;
       const telemetry = telemetryRef.current;
       telemetry.wallCollisions += 1;
@@ -388,11 +447,24 @@ export default function EchoGame() {
         (collision) => now - collision.time < 30_000,
       );
       ripplesRef.current.push({ x: attemptedX, y: attemptedY, startedAt: now });
-      cancelNavigationSequence();
-      navigationSchedulerRef.current.suppressUntil(now + 220);
-      tone(92, 0.09, 0.035, "triangle", 68);
+      cancelGameplaySequence(false);
+      wallSuppressedUntilRef.current = Math.max(wallSuppressedUntilRef.current, now + 430);
+      audioPriorityRef.current = { priority: "COLLISION", until: now + 150 };
+      setAudioPriority("COLLISION");
+      setAudioOutput(`COLLISION_${direction}`);
+      setCurrentCollision(direction);
+      audioManagerRef.current?.playGameplayCue({ family: "COLLISION", direction });
+      const sequence = navigationSequenceRef.current;
+      const clearTimer = window.setTimeout(() => {
+        if (navigationSequenceRef.current !== sequence) return;
+        audioPriorityRef.current = { priority: "NONE", until: -Infinity };
+        setAudioPriority("NONE");
+        setAudioOutput("NONE");
+        setCurrentCollision("NONE");
+      }, 170);
+      navigationTimersRef.current.push(clearTimer);
     },
-    [cancelNavigationSequence, tone],
+    [cancelGameplaySequence],
   );
 
   const emitEcho = useCallback(
@@ -406,13 +478,36 @@ export default function EchoGame() {
       telemetryRef.current.echoUses += 1;
       telemetryRef.current.lastEchoAt = now;
       setCooldownLeft(ECHO_COOLDOWN);
-      cancelNavigationSequence();
-      navigationSchedulerRef.current.suppressUntil(
-        now + (reducedMotionRef.current ? 420 : 920),
+      const cell = worldToCell(player);
+      const path = shortestPath(cell);
+      const breadcrumb = createEchoBreadcrumb(path, isWall);
+      const nextDirection = breadcrumb[0] ?? "NONE";
+      setPlayerCell(cell);
+      setShortestPathLength(Math.max(0, path.length - 1));
+      setEchoNextDirection(nextDirection);
+
+      const collisionDelay =
+        audioPriorityRef.current.priority === "COLLISION" && audioPriorityRef.current.until > now
+          ? audioPriorityRef.current.until - now + 35
+          : 0;
+      wallSuppressedUntilRef.current = Math.max(
+        wallSuppressedUntilRef.current,
+        now +
+          collisionDelay +
+          Math.max(1, breadcrumb.length) * ECHO_STEP_INTERVAL_MS +
+          1_000,
       );
-      tone(165, reducedMotionRef.current ? 0.35 : 0.85, 0.06, "sine", 440);
+      if (collisionDelay > 0) {
+        const timer = window.setTimeout(
+          () => playEchoRoute(breadcrumb, performance.now()),
+          collisionDelay,
+        );
+        navigationTimersRef.current.push(timer);
+      } else {
+        playEchoRoute(breadcrumb, now);
+      }
     },
-    [cancelNavigationSequence, tone],
+    [playEchoRoute],
   );
 
   const requestHint = useCallback(async (trigger: AgentTrigger, navigation: NavigationContext) => {
@@ -505,10 +600,12 @@ export default function EchoGame() {
     lastEchoRef.current = -Infinity;
     lastFrameRef.current = now;
     lastTrailRef.current = now;
-    cancelNavigationSequence();
-    navigationSchedulerRef.current.reset();
-    localGeometryRef.current = INITIAL_GEOMETRY;
-    lastGeometryAnalysisRef.current = now;
+    cancelGameplaySequence();
+    wallSchedulerRef.current.reset();
+    nearbyWallsRef.current = INITIAL_NEARBY_WALLS;
+    lastWallAnalysisRef.current = now;
+    wallSuppressedUntilRef.current = -Infinity;
+    audioPriorityRef.current = { priority: "NONE", until: -Infinity };
     lastTelemetryRef.current = now;
     lastAgentCheckRef.current = now;
     startedAtRef.current = now;
@@ -521,9 +618,15 @@ export default function EchoGame() {
     setGuideStatus("quiet");
     setDebugTrigger("No trigger yet");
     setCooldownLeft(0);
-    setLocalGeometry(INITIAL_GEOMETRY);
+    setNearbyWalls(INITIAL_NEARBY_WALLS);
+    setPlayerCell(SPAWN);
+    setCurrentCollision("NONE");
+    setShortestPathLength(Math.max(0, shortestPath(SPAWN).length - 1));
+    setEchoNextDirection(
+      createEchoBreadcrumb(shortestPath(SPAWN), isWall)[0] ?? "NONE",
+    );
+    setAudioPriority("NONE");
     setAudioOutput("NONE");
-    setAudioSector("NONE");
     setGamePhase("playing");
     initializeAudio();
     audioManagerRef.current?.updateListenerFromPlayer(playerRef.current, "east");
@@ -536,7 +639,7 @@ export default function EchoGame() {
     });
     startAmbient();
     window.setTimeout(() => canvasRef.current?.focus(), 0);
-  }, [cancelNavigationSequence, initializeAudio, setGamePhase, startAmbient]);
+  }, [cancelGameplaySequence, initializeAudio, setGamePhase, startAmbient]);
 
   useEffect(() => {
     debugRef.current = debug;
@@ -553,6 +656,10 @@ export default function EchoGame() {
     volumeRef.current = volume;
     audioManagerRef.current?.setMasterVolume(volume);
   }, [volume]);
+
+  useEffect(() => {
+    audioManagerRef.current?.setGameplayPriority(audioPriority);
+  }, [audioPriority]);
 
   useEffect(() => {
     const media = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -630,9 +737,23 @@ export default function EchoGame() {
           const moveX = xInput * MOVE_SPEED * delta;
           const moveY = yInput * MOVE_SPEED * delta;
           if (canOccupy(player.x + moveX, player.y)) player.x += moveX;
-          else registerCollision(now, player.x + Math.sign(moveX) * 0.28, player.y);
+          else if (moveX !== 0) {
+            registerCollision(
+              now,
+              player.x + Math.sign(moveX) * 0.28,
+              player.y,
+              moveX < 0 ? "WEST" : "EAST",
+            );
+          }
           if (canOccupy(player.x, player.y + moveY)) player.y += moveY;
-          else registerCollision(now, player.x, player.y + Math.sign(moveY) * 0.28);
+          else if (moveY !== 0) {
+            registerCollision(
+              now,
+              player.x,
+              player.y + Math.sign(moveY) * 0.28,
+              moveY < 0 ? "NORTH" : "SOUTH",
+            );
+          }
 
           telemetryRef.current.movementDirection =
             Math.abs(xInput) > Math.abs(yInput)
@@ -657,33 +778,34 @@ export default function EchoGame() {
           telemetryRef.current.movementDirection,
         );
 
-        const audioManager = audioManagerRef.current;
-        if (
-          audioManager &&
-          now - lastGeometryAnalysisRef.current >= GEOMETRY_ANALYSIS_INTERVAL
-        ) {
-          const geometry = analyzeLocalGeometry(
-            player,
-            audioManager.currentFacingDirection,
-            isWall,
-          );
-          localGeometryRef.current = geometry;
-          setLocalGeometry(geometry);
-          const decision = navigationSchedulerRef.current.next(
+        if (now - lastWallAnalysisRef.current >= WALL_ANALYSIS_INTERVAL) {
+          const walls = detectNearbyWalls(player, isWall);
+          nearbyWallsRef.current = walls;
+          setNearbyWalls(walls);
+          const wallPlan = wallSchedulerRef.current.next(
             now,
-            geometry,
-            travelled > 0.001,
+            walls,
+            wallSuppressedUntilRef.current,
           );
-          if (decision.orientationChanged) cancelNavigationSequence();
-          if (decision.plan) {
-            playNavigationPlan(decision.plan);
+          const higherPriorityActive =
+            (audioPriorityRef.current.priority === "COLLISION" ||
+              audioPriorityRef.current.priority === "ECHO") &&
+            audioPriorityRef.current.until > now;
+          if (wallPlan && !higherPriorityActive) {
+            playWallProximityPlan(wallPlan, now);
           }
-          lastGeometryAnalysisRef.current = now;
+          lastWallAnalysisRef.current = now;
         }
 
         if (now - lastTelemetryRef.current > 500) {
           const cell = worldToCell(player);
-          const pathDistance = Math.max(0, shortestPath(cell).length - 1);
+          const currentPath = shortestPath(cell);
+          const pathDistance = Math.max(0, currentPath.length - 1);
+          setPlayerCell(cell);
+          setShortestPathLength(pathDistance);
+          setEchoNextDirection(
+            createEchoBreadcrumb(currentPath, isWall)[0] ?? "NONE",
+          );
           const telemetry = telemetryRef.current;
           telemetry.playerPosition = { ...player };
           telemetry.distanceToExit = pathDistance;
@@ -741,8 +863,8 @@ export default function EchoGame() {
           pendingHintRef.current?.abort();
           pendingHintRef.current = null;
           keysRef.current.clear();
-          cancelNavigationSequence();
-          navigationSchedulerRef.current.reset();
+          cancelGameplaySequence();
+          wallSchedulerRef.current.reset();
           stopAmbient();
           tone(392, 0.9, 0.055, "sine", 784);
           setStats({
@@ -931,8 +1053,8 @@ export default function EchoGame() {
     };
   }, [
     canOccupy,
-    cancelNavigationSequence,
-    playNavigationPlan,
+    cancelGameplaySequence,
+    playWallProximityPlan,
     registerCollision,
     requestHint,
     setGamePhase,
@@ -943,10 +1065,10 @@ export default function EchoGame() {
   useEffect(() => {
     return () => {
       pendingHintRef.current?.abort();
-      cancelNavigationSequence();
+      cancelGameplaySequence();
       stopAmbient();
     };
-  }, [cancelNavigationSequence, stopAmbient]);
+  }, [cancelGameplaySequence, stopAmbient]);
 
   const touchMove = (direction: Direction, pressed: boolean) => {
     const key =
@@ -1038,25 +1160,22 @@ export default function EchoGame() {
           {phase === "playing" && showSpatialDebug && !blindNavigationTest && (
             <div className="spatial-audio-debug" aria-live="polite">
               <div className="spatial-debug-heading">
-                <span>Spatial audio</span>
-                <strong>{localGeometry.geometryType.replace("_", " ")}</strong>
+                <span>Cardinal audio</span>
+                <strong>{audioPriority}</strong>
               </div>
               <dl>
-                <div><dt>Facing</dt><dd>{localGeometry.facing}</dd></div>
-                <div>
-                  <dt>Front</dt>
-                  <dd>{localGeometry.frontBlocked ? "wall" : "open"} · {localGeometry.frontDistance.toFixed(1)}</dd>
-                </div>
-                <div>
-                  <dt>Left</dt>
-                  <dd>{localGeometry.leftBlocked ? "wall" : "open"} · {localGeometry.leftDistance.toFixed(1)}</dd>
-                </div>
-                <div>
-                  <dt>Right</dt>
-                  <dd>{localGeometry.rightBlocked ? "wall" : "open"} · {localGeometry.rightDistance.toFixed(1)}</dd>
-                </div>
-                <div><dt>Output</dt><dd>{audioOutput.replace("_", " ")}</dd></div>
-                <div><dt>Sector</dt><dd>{audioSector}</dd></div>
+                <div><dt>Player cell</dt><dd>{playerCell.x}, {playerCell.y}</dd></div>
+                {(["NORTH", "SOUTH", "WEST", "EAST"] as const).map((direction) => (
+                  <div key={direction}>
+                    <dt>Wall {direction}</dt>
+                    <dd>{nearbyWalls[direction].near ? "YES" : "NO"}</dd>
+                  </div>
+                ))}
+                <div><dt>Collision</dt><dd>{currentCollision}</dd></div>
+                <div><dt>Path length</dt><dd>{shortestPathLength}</dd></div>
+                <div><dt>Echo next</dt><dd>{echoNextDirection}</dd></div>
+                <div><dt>Priority</dt><dd>{audioPriority}</dd></div>
+                <div><dt>Output</dt><dd>{audioOutput}</dd></div>
               </dl>
             </div>
           )}
@@ -1187,32 +1306,25 @@ export default function EchoGame() {
         </label>
         <p>Agent trigger: {debugTrigger}</p>
         <div className="isolated-audio-tests">
-          <strong>Isolated spatial tests</strong>
+          <strong>Isolated cardinal tests</strong>
           <p>One cue at a time. Headphones recommended.</p>
-          <span>Wall</span>
-          <div className="audio-test-grid">
-            {(["LEFT", "FRONT", "RIGHT"] as const).map((sector) => (
-              <button
-                type="button"
-                key={`wall-${sector}`}
-                onClick={() => playIsolatedNavigationCue("WALL", sector)}
-              >
-                {sector}
-              </button>
-            ))}
-          </div>
-          <span>Opening</span>
-          <div className="audio-test-grid">
-            {(["LEFT", "FRONT", "RIGHT"] as const).map((sector) => (
-              <button
-                type="button"
-                key={`opening-${sector}`}
-                onClick={() => playIsolatedNavigationCue("OPENING", sector)}
-              >
-                {sector}
-              </button>
-            ))}
-          </div>
+          {(["WALL", "COLLISION", "ECHO"] as const).map((family) => (
+            <div className="audio-test-family" key={family}>
+              <span>{family === "COLLISION" ? "Collision" : family}</span>
+              <div className="audio-test-grid">
+                {(["NORTH", "SOUTH", "WEST", "EAST"] as const).map((direction) => (
+                  <button
+                    type="button"
+                    key={`${family}-${direction}`}
+                    onClick={() => playIsolatedGameplayCue(family, direction)}
+                  >
+                    {family === "COLLISION" ? "Hit" : family === "ECHO" ? "Echo" : "Wall"}{" "}
+                    {direction}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
         </div>
         <div className="developer-audio-readout">
           <strong>Spatial audio</strong>
