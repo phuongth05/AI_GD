@@ -943,6 +943,76 @@ kbd {
   letter-spacing: 0.08em;
 }
 
+.gameplay-help-copy {
+  width: min(480px, 100%);
+  text-align: left;
+}
+
+.gameplay-help-copy h2 {
+  margin: 8px 0 22px;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(2rem, 4vw, 3.3rem);
+  font-weight: 400;
+  letter-spacing: -0.025em;
+}
+
+.gameplay-help-controls {
+  margin: 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.gameplay-help-controls div {
+  display: grid;
+  grid-template-columns: 90px 1fr;
+  gap: 18px;
+  padding: 12px 0;
+}
+
+.gameplay-help-controls div + div {
+  border-top: 1px solid rgba(155, 217, 224, 0.09);
+}
+
+.gameplay-help-controls dt {
+  color: var(--cyan-bright);
+  font-size: 0.68rem;
+  font-weight: 680;
+  letter-spacing: 0.1em;
+}
+
+.gameplay-help-controls dd {
+  margin: 0;
+  color: #afc2c4;
+  font-size: 0.8rem;
+}
+
+.audio-language-reference {
+  margin-top: 22px;
+}
+
+.audio-language-reference h3 {
+  margin: 0 0 10px;
+  color: #83999c;
+  font-size: 0.68rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.audio-language-reference ul {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  color: #a5b8ba;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  list-style: none;
+}
+
+.gameplay-help-resume {
+  margin-top: 26px;
+}
+
 .audio-settings-copy {
   text-align: left;
 }

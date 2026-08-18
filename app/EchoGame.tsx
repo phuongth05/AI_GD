@@ -48,6 +48,7 @@ import {
   type Telemetry,
 } from "./game";
 import { canTransitionGameState, type GameState } from "./game-state";
+import { GAMEPLAY_HELP, shouldOpenGameplayHelp } from "./gameplay-help";
 import {
   createRunStats,
   recordRunCellVisit,
@@ -58,7 +59,7 @@ import {
   type RunMovementDirection,
 } from "./run-stats";
 
-type PausePanel = "menu" | "audio-settings";
+type PausePanel = "menu" | "audio-settings" | "help";
 type TutorialStep = 1 | 2 | 3 | 4;
 
 interface Pulse extends Point {
@@ -996,6 +997,12 @@ export default function EchoGame() {
     transitionTo("PAUSED");
   }, [cancelGameplaySequence, stopAmbient, transitionTo]);
 
+  const showGameplayHelp = useCallback(() => {
+    if (gameStateRef.current !== "PLAYING") return;
+    pauseGame();
+    setPausePanel("help");
+  }, [pauseGame]);
+
   useEffect(() => {
     audioFailureHandlerRef.current = () => {
       if (
@@ -1189,6 +1196,11 @@ export default function EchoGame() {
         return;
       }
       if (gameStateRef.current !== "PLAYING") return;
+      if (shouldOpenGameplayHelp(key, true, event.repeat)) {
+        event.preventDefault();
+        showGameplayHelp();
+        return;
+      }
       if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(key)) {
         event.preventDefault();
       }
@@ -1205,7 +1217,14 @@ export default function EchoGame() {
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleBlur);
     };
-  }, [emitEcho, pauseGame, playTutorialEcho, prepareTutorialNavigationAudio, resumeGame]);
+  }, [
+    emitEcho,
+    pauseGame,
+    playTutorialEcho,
+    prepareTutorialNavigationAudio,
+    resumeGame,
+    showGameplayHelp,
+  ]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -2021,7 +2040,13 @@ export default function EchoGame() {
               className="screen-overlay pause-screen"
               role="dialog"
               aria-modal="true"
-              aria-labelledby={pausePanel === "menu" ? "pause-title" : "audio-settings-title"}
+              aria-labelledby={
+                pausePanel === "menu"
+                  ? "pause-title"
+                  : pausePanel === "help"
+                    ? "gameplay-help-title"
+                    : "audio-settings-title"
+              }
             >
               {pausePanel === "menu" ? (
                 <div className="victory-copy pause-copy">
@@ -2048,6 +2073,31 @@ export default function EchoGame() {
                       MAIN MENU
                     </button>
                   </div>
+                  <p className="pause-shortcut"><kbd>ESC</kbd> Resume</p>
+                </div>
+              ) : pausePanel === "help" ? (
+                <div className="gameplay-help-copy">
+                  <p className="eyebrow">Static gameplay reference</p>
+                  <h2 id="gameplay-help-title">HELP</h2>
+                  <dl className="gameplay-help-controls">
+                    {GAMEPLAY_HELP.controls.map((control) => (
+                      <div key={control.action}>
+                        <dt>{control.action}</dt>
+                        <dd>{control.keys}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  <div className="audio-language-reference" aria-labelledby="audio-language-title">
+                    <h3 id="audio-language-title">Audio language</h3>
+                    <ul>
+                      {GAMEPLAY_HELP.audioLanguage.map((cue) => (
+                        <li key={cue}>{cue}</li>
+                      ))}
+                    </ul>
+                  </div>
+                  <button className="primary-button gameplay-help-resume" type="button" onClick={resumeGame}>
+                    RESUME <span aria-hidden="true">→</span>
+                  </button>
                   <p className="pause-shortcut"><kbd>ESC</kbd> Resume</p>
                 </div>
               ) : (
@@ -2201,6 +2251,7 @@ export default function EchoGame() {
           <span><kbd>WASD</kbd> Move</span>
           <span><kbd>SPACE</kbd> Echo</span>
           <span><kbd>ESC</kbd> Pause</span>
+          <span><kbd>H</kbd> Help</span>
         </div>
       </footer>
 
