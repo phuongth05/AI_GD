@@ -98,9 +98,8 @@ export function getGameplayCueAcoustics(
           ? 0.09
           : 0.105) * intensity,
     type: options.family === "COLLISION" ? "square" : "sine",
-    // Calibrated against Echo Steps' deployed headphone output: its channel
-    // path reaches the listener mirrored, so compensate once at this boundary.
-    pan: options.direction === "WEST" ? 0.98 : options.direction === "EAST" ? -0.98 : 0,
+    // Standard stereo convention: negative is the left channel, positive is right.
+    pan: options.direction === "WEST" ? -0.98 : options.direction === "EAST" ? 0.98 : 0,
   };
 }
 

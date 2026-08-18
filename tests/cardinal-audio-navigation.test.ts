@@ -16,8 +16,8 @@ test("cardinal Echo directions are deliberately unmistakable", () => {
   const west = getGameplayCueAcoustics({ family: "ECHO", direction: "WEST" });
   const east = getGameplayCueAcoustics({ family: "ECHO", direction: "EAST" });
 
-  assert.equal(west.pan, 0.98, "deployed output compensation for WEST changed");
-  assert.equal(east.pan, -0.98, "deployed output compensation for EAST changed");
+  assert.equal(west.pan, -0.98, "WEST must play in the left channel");
+  assert.equal(east.pan, 0.98, "EAST must play in the right channel");
   assert.equal(north.pan, 0);
   assert.equal(south.pan, 0);
   assert.ok(north.frequency / south.frequency >= 4, "north/south pitch gap is too subtle");
