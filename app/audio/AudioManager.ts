@@ -103,6 +103,11 @@ interface WindowWithLegacyAudio extends Window {
   webkitAudioContext?: typeof AudioContext;
 }
 
+interface AudioManagerOptions {
+  onInitialized?: () => void;
+  onAvailabilityChanged?: (available: boolean) => void;
+}
+
 const DIRECTION_YAWS: Record<Exclude<FacingDirection, "idle">, number> = {
   east: 0,
   south: Math.PI / 2,
@@ -133,9 +138,11 @@ export class AudioManager {
   private listenerForward = { x: 1, z: 0 };
   private listenerPosition: AudioWorldPosition = { x: 0, y: 0, z: 0 };
   private readonly onInitialized?: () => void;
+  private readonly onAvailabilityChanged?: (available: boolean) => void;
 
-  constructor(options?: { onInitialized?: () => void }) {
+  constructor(options?: AudioManagerOptions) {
     this.onInitialized = options?.onInitialized;
+    this.onAvailabilityChanged = options?.onAvailabilityChanged;
   }
 
   get initialized(): boolean {
@@ -160,8 +167,20 @@ export class AudioManager {
   /** Must be called from a click, key press, or other user gesture. */
   initialize(): boolean {
     if (this.context && this.masterGain) {
-      if (this.context.state === "suspended") void this.context.resume();
-      return true;
+      if (this.context.state === "closed") {
+        this.context.onstatechange = null;
+        this.context = null;
+        this.masterGain = null;
+        this.navigationGain = null;
+      } else {
+        if (this.context.state === "suspended") {
+          void this.context
+            .resume()
+            .then(() => this.reportAvailability(this.context?.state === "running"))
+            .catch(() => this.reportAvailability(false));
+        }
+        return true;
+      }
     }
     if (typeof window === "undefined") {
       return false;
@@ -169,21 +188,65 @@ export class AudioManager {
 
     const AudioContextClass =
       window.AudioContext ?? (window as WindowWithLegacyAudio).webkitAudioContext;
-    if (!AudioContextClass) return false;
-    const context = new AudioContextClass();
-    const masterGain = context.createGain();
-    const navigationGain = context.createGain();
-    masterGain.gain.value = this.enabled ? this.masterVolume : 0;
-    navigationGain.gain.value = this.navigationEnabled ? 1 : 0;
-    navigationGain.connect(masterGain);
-    masterGain.connect(context.destination);
-    this.context = context;
-    this.masterGain = masterGain;
-    this.navigationGain = navigationGain;
-    this.applyListenerPose();
-    if (context.state === "suspended") void context.resume();
-    this.onInitialized?.();
-    return true;
+    if (!AudioContextClass) {
+      this.reportAvailability(false);
+      return false;
+    }
+
+    let context: AudioContext | null = null;
+    try {
+      context = new AudioContextClass();
+      const masterGain = context.createGain();
+      const navigationGain = context.createGain();
+      masterGain.gain.value = this.enabled ? this.masterVolume : 0;
+      navigationGain.gain.value = this.navigationEnabled ? 1 : 0;
+      navigationGain.connect(masterGain);
+      masterGain.connect(context.destination);
+      this.context = context;
+      this.masterGain = masterGain;
+      this.navigationGain = navigationGain;
+      context.onstatechange = () => this.reportAvailability(context.state === "running");
+      this.applyListenerPose();
+      if (context.state === "suspended") {
+        void context
+          .resume()
+          .then(() => this.reportAvailability(context.state === "running"))
+          .catch(() => this.reportAvailability(false));
+      } else {
+        this.reportAvailability(context.state === "running");
+      }
+      this.onInitialized?.();
+      return true;
+    } catch {
+      if (context) {
+        context.onstatechange = null;
+        if (context.state !== "closed") void context.close();
+      }
+      this.context = null;
+      this.masterGain = null;
+      this.navigationGain = null;
+      this.reportAvailability(false);
+      return false;
+    }
+  }
+
+  async ensureReady(): Promise<boolean> {
+    if (!this.initialize() || !this.context) {
+      this.reportAvailability(false);
+      return false;
+    }
+
+    try {
+      if (this.context.state !== "running" && this.context.state !== "closed") {
+        await this.context.resume();
+      }
+      const available = this.context.state === "running";
+      this.reportAvailability(available);
+      return available;
+    } catch {
+      this.reportAvailability(false);
+      return false;
+    }
   }
 
   setEnabled(enabled: boolean): void {
@@ -471,10 +534,15 @@ export class AudioManager {
     this.cancelGameplayCues(0.005);
     this.stopAmbient();
     const context = this.context;
+    if (context) context.onstatechange = null;
     this.context = null;
     this.masterGain = null;
     this.navigationGain = null;
     if (context && context.state !== "closed") void context.close();
+  }
+
+  private reportAvailability(available: boolean): void {
+    this.onAvailabilityChanged?.(available);
   }
 
   private startToneSource(source: ToneSource): void {

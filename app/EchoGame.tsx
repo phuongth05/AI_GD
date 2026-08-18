@@ -13,6 +13,11 @@ import {
   parseAudioSettings,
 } from "./audio/settings";
 import {
+  isAudioFirstNavigationUnavailable,
+  type AudioAvailability,
+  type AudioNavigationMode,
+} from "./audio/audio-first-safety";
+import {
   WallProximityScheduler,
   ECHO_STEP_INTERVAL_MS,
   createEchoBreadcrumb,
@@ -44,7 +49,6 @@ import {
 } from "./game";
 import { canTransitionGameState, type GameState } from "./game-state";
 
-type AudioNavigationMode = "visual-audio" | "audio-first";
 type PausePanel = "menu" | "audio-settings";
 type TutorialStep = 1 | 2 | 3 | 4;
 
@@ -156,6 +160,7 @@ export default function EchoGame() {
   const navigationAudioRef = useRef(DEFAULT_AUDIO_SETTINGS.navigationEnabled);
   const ambientAudioRef = useRef(DEFAULT_AUDIO_SETTINGS.ambientEnabled);
   const audioNavigationModeRef = useRef<AudioNavigationMode>("visual-audio");
+  const audioFailureHandlerRef = useRef<() => void>(() => undefined);
   const blindNavigationRef = useRef(false);
   const audioManagerRef = useRef<AudioManager | null>(null);
   const tutorialStepRef = useRef<TutorialStep>(1);
@@ -195,7 +200,9 @@ export default function EchoGame() {
   const [tutorialEchoPlayed, setTutorialEchoPlayed] = useState(false);
   const [audioNavigationMode, setAudioNavigationMode] =
     useState<AudioNavigationMode>("visual-audio");
-  const [audioInitialized, setAudioInitialized] = useState(false);
+  const [audioAvailability, setAudioAvailability] = useState<AudioAvailability>("idle");
+  const [showAudioSafety, setShowAudioSafety] = useState(false);
+  const [audioEnablePending, setAudioEnablePending] = useState(false);
   const [nearbyWalls, setNearbyWalls] = useState<NearbyWalls>(INITIAL_NEARBY_WALLS);
   const [playerCell, setPlayerCell] = useState(SPAWN);
   const [currentCollision, setCurrentCollision] =
@@ -217,6 +224,7 @@ export default function EchoGame() {
     spatializer: "HRTF" as "HRTF" | "stereo" | "center",
   });
   const [stats, setStats] = useState(INITIAL_RUN_STATS);
+  const audioInitialized = audioAvailability === "ready";
 
   const transitionTo = useCallback((next: GameState) => {
     if (!canTransitionGameState(gameStateRef.current, next)) return;
@@ -226,7 +234,13 @@ export default function EchoGame() {
 
   useEffect(() => {
     const manager = new AudioManager({
-      onInitialized: () => setAudioInitialized(true),
+      onAvailabilityChanged: (available) => {
+        setAudioAvailability(available ? "ready" : "failed");
+        if (!available && audioNavigationModeRef.current === "audio-first") {
+          if (gameStateRef.current === "PLAYING") audioFailureHandlerRef.current();
+          else setShowAudioSafety(true);
+        }
+      },
     });
     manager.setEnabled(!mutedRef.current);
     manager.setMasterVolume(volumeRef.current);
@@ -292,8 +306,23 @@ export default function EchoGame() {
     manager.setNavigationEnabled(navigationAudioRef.current);
     manager.setAmbientEnabled(ambientAudioRef.current);
     const initialized = manager.initialize();
-    if (initialized) setAudioInitialized(true);
+    if (!initialized) setAudioAvailability("failed");
     return initialized;
+  }, []);
+
+  const ensureNavigationAudio = useCallback(async () => {
+    if (mutedRef.current || !navigationAudioRef.current) return false;
+    const manager = audioManagerRef.current;
+    if (!manager) {
+      setAudioAvailability("failed");
+      return false;
+    }
+    manager.setEnabled(true);
+    manager.setNavigationEnabled(true);
+    manager.setMasterVolume(volumeRef.current);
+    const available = await manager.ensureReady();
+    setAudioAvailability(available ? "ready" : "failed");
+    return available;
   }, []);
 
   const tone = useCallback(
@@ -517,30 +546,40 @@ export default function EchoGame() {
   }, [playEchoRoute, prepareTutorialNavigationAudio]);
 
   const handleAudioToggle = useCallback(() => {
-    setMuted((current) => {
-      const nextMuted = !current;
-      mutedRef.current = nextMuted;
-      const manager = audioManagerRef.current;
-      if (!nextMuted) {
-        manager?.setEnabled(true);
-        initializeAudio();
-        if (gameStateRef.current === "PLAYING") manager?.startAmbient();
-      } else {
-        cancelGameplaySequence();
-        manager?.setEnabled(false);
+    const nextMuted = !mutedRef.current;
+    mutedRef.current = nextMuted;
+    setMuted(nextMuted);
+    const manager = audioManagerRef.current;
+    if (!nextMuted) {
+      manager?.setEnabled(true);
+      initializeAudio();
+      if (gameStateRef.current === "PLAYING") manager?.startAmbient();
+    } else {
+      cancelGameplaySequence();
+      manager?.setEnabled(false);
+      if (
+        audioNavigationModeRef.current === "audio-first" &&
+        gameStateRef.current === "PLAYING"
+      ) {
+        audioFailureHandlerRef.current();
       }
-      return nextMuted;
-    });
+    }
   }, [cancelGameplaySequence, initializeAudio]);
 
   const handleNavigationAudioToggle = useCallback(() => {
-    setNavigationAudioEnabled((current) => {
-      const nextEnabled = !current;
-      navigationAudioRef.current = nextEnabled;
-      audioManagerRef.current?.setNavigationEnabled(nextEnabled);
-      if (!nextEnabled) cancelGameplaySequence();
-      return nextEnabled;
-    });
+    const nextEnabled = !navigationAudioRef.current;
+    navigationAudioRef.current = nextEnabled;
+    setNavigationAudioEnabled(nextEnabled);
+    audioManagerRef.current?.setNavigationEnabled(nextEnabled);
+    if (!nextEnabled) {
+      cancelGameplaySequence();
+      if (
+        audioNavigationModeRef.current === "audio-first" &&
+        gameStateRef.current === "PLAYING"
+      ) {
+        audioFailureHandlerRef.current();
+      }
+    }
   }, [cancelGameplaySequence]);
 
   const handleAmbientAudioToggle = useCallback(() => {
@@ -562,17 +601,45 @@ export default function EchoGame() {
       setAudioNavigationMode(nextMode);
       if (nextMode === "audio-first") {
         revealsRef.current.clear();
+        if (
+          mutedRef.current ||
+          !navigationAudioRef.current ||
+          audioAvailability === "failed"
+        ) {
+          setShowAudioSafety(true);
+          if (gameStateRef.current === "PLAYING") audioFailureHandlerRef.current();
+        }
         if (!mutedRef.current) {
-          initializeAudio();
+          if (!initializeAudio()) setShowAudioSafety(true);
           if (gameStateRef.current === "PLAYING") startAmbient();
         }
       }
+      if (nextMode === "visual-audio") setShowAudioSafety(false);
       if (gameStateRef.current === "PLAYING") {
         window.setTimeout(() => canvasRef.current?.focus(), 0);
       }
     },
-    [initializeAudio, startAmbient],
+    [audioAvailability, initializeAudio, startAmbient],
   );
+
+  const handleEnableNavigationAudio = useCallback(async () => {
+    if (audioEnablePending) return;
+    setAudioEnablePending(true);
+    mutedRef.current = false;
+    navigationAudioRef.current = true;
+    setMuted(false);
+    setNavigationAudioEnabled(true);
+    audioManagerRef.current?.setEnabled(true);
+    audioManagerRef.current?.setNavigationEnabled(true);
+    const available = await ensureNavigationAudio();
+    setShowAudioSafety(!available);
+    setAudioEnablePending(false);
+  }, [audioEnablePending, ensureNavigationAudio]);
+
+  const useVisualAudioMode = useCallback(() => {
+    handleAudioNavigationMode("visual-audio");
+    setShowAudioSafety(false);
+  }, [handleAudioNavigationMode]);
 
   const handleBlindNavigationTest = useCallback((enabled: boolean) => {
     blindNavigationRef.current = enabled;
@@ -848,11 +915,30 @@ export default function EchoGame() {
     window.setTimeout(() => canvasRef.current?.focus(), 0);
   }, [cancelGameplaySequence, initializeAudio, startAmbient]);
 
-  const startGame = useCallback(() => {
+  const confirmAudioFirstReady = useCallback(async () => {
+    const unavailable = isAudioFirstNavigationUnavailable({
+      mode: audioNavigationModeRef.current,
+      masterAudioEnabled: !mutedRef.current,
+      navigationAudioEnabled: navigationAudioRef.current,
+      availability: audioAvailability,
+    });
+    if (unavailable) {
+      setShowAudioSafety(true);
+      return false;
+    }
+    if (audioNavigationModeRef.current !== "audio-first") return true;
+    const available = await ensureNavigationAudio();
+    if (!available) setShowAudioSafety(true);
+    return available;
+  }, [audioAvailability, ensureNavigationAudio]);
+
+  const startGame = useCallback(async () => {
+    if (gameStateRef.current !== "MENU" && gameStateRef.current !== "TUTORIAL") return;
+    if (!(await confirmAudioFirstReady())) return;
     if (gameStateRef.current !== "MENU" && gameStateRef.current !== "TUTORIAL") return;
     initializeRun(performance.now());
     transitionTo("PLAYING");
-  }, [initializeRun, transitionTo]);
+  }, [confirmAudioFirstReady, initializeRun, transitionTo]);
 
   const showTutorial = useCallback(() => {
     if (gameStateRef.current !== "MENU") return;
@@ -875,7 +961,25 @@ export default function EchoGame() {
     transitionTo("PAUSED");
   }, [cancelGameplaySequence, stopAmbient, transitionTo]);
 
-  const resumeGame = useCallback(() => {
+  useEffect(() => {
+    audioFailureHandlerRef.current = () => {
+      if (
+        audioNavigationModeRef.current !== "audio-first" ||
+        gameStateRef.current !== "PLAYING"
+      ) {
+        return;
+      }
+      pauseGame();
+      setShowAudioSafety(true);
+    };
+    return () => {
+      audioFailureHandlerRef.current = () => undefined;
+    };
+  }, [pauseGame]);
+
+  const resumeGame = useCallback(async () => {
+    if (gameStateRef.current !== "PAUSED") return;
+    if (!(await confirmAudioFirstReady())) return;
     if (gameStateRef.current !== "PAUSED") return;
     const now = performance.now();
     const pausedFor = Math.max(0, now - pausedAtRef.current);
@@ -933,13 +1037,14 @@ export default function EchoGame() {
       startAmbient();
     }
     window.setTimeout(() => canvasRef.current?.focus(), 0);
-  }, [initializeAudio, startAmbient, transitionTo]);
+  }, [confirmAudioFirstReady, initializeAudio, startAmbient, transitionTo]);
 
-  const restartGame = useCallback(() => {
+  const restartGame = useCallback(async () => {
+    if (!(await confirmAudioFirstReady())) return;
     setPausePanel("menu");
     initializeRun(performance.now());
     transitionTo("PLAYING");
-  }, [initializeRun, transitionTo]);
+  }, [confirmAudioFirstReady, initializeRun, transitionTo]);
 
   const returnToMainMenu = useCallback(() => {
     if (gameStateRef.current !== "PAUSED") return;
@@ -1603,10 +1708,35 @@ export default function EchoGame() {
             </div>
           )}
 
-          {audioNavigationMode === "audio-first" && (muted || !navigationAudioEnabled) && (
-            <div className="audio-first-warning" role="alert">
-              <strong>Directional audio unavailable.</strong>
-              <span>Navigation audio is required for audio-first play.</span>
+          {showAudioSafety && audioNavigationMode === "audio-first" && (
+            <div
+              className="screen-overlay audio-safety-screen"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="audio-safety-title"
+              aria-describedby="audio-safety-description"
+            >
+              <div className="audio-safety-copy">
+                <p className="eyebrow">Audio First safeguard</p>
+                <h2 id="audio-safety-title">Navigation audio unavailable</h2>
+                <p id="audio-safety-description">
+                  Audio First mode requires navigation audio.
+                </p>
+                <div className="audio-safety-actions">
+                  <button
+                    className="primary-button"
+                    type="button"
+                    disabled={audioEnablePending}
+                    aria-busy={audioEnablePending}
+                    onClick={handleEnableNavigationAudio}
+                  >
+                    ENABLE AUDIO
+                  </button>
+                  <button className="secondary-button" type="button" onClick={useVisualAudioMode}>
+                    USE VISUAL + AUDIO
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 
