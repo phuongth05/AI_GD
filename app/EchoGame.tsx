@@ -8,6 +8,11 @@ import {
   type GameplayCueFamily,
 } from "./audio/AudioManager";
 import {
+  AUDIO_SETTINGS_STORAGE_KEY,
+  DEFAULT_AUDIO_SETTINGS,
+  parseAudioSettings,
+} from "./audio/settings";
+import {
   WallProximityScheduler,
   ECHO_STEP_INTERVAL_MS,
   createEchoBreadcrumb,
@@ -40,6 +45,7 @@ import {
 import { canTransitionGameState, type GameState } from "./game-state";
 
 type AudioNavigationMode = "visual-audio" | "audio-first";
+type PausePanel = "menu" | "audio-settings";
 
 interface Pulse extends Point {
   startedAt: number;
@@ -141,8 +147,10 @@ export default function EchoGame() {
   const pendingHintRef = useRef<AbortController | null>(null);
   const debugRef = useRef(false);
   const reducedMotionRef = useRef(false);
-  const mutedRef = useRef(false);
-  const volumeRef = useRef(0.45);
+  const mutedRef = useRef(!DEFAULT_AUDIO_SETTINGS.masterEnabled);
+  const volumeRef = useRef(DEFAULT_AUDIO_SETTINGS.masterVolume);
+  const navigationAudioRef = useRef(DEFAULT_AUDIO_SETTINGS.navigationEnabled);
+  const ambientAudioRef = useRef(DEFAULT_AUDIO_SETTINGS.ambientEnabled);
   const audioNavigationModeRef = useRef<AudioNavigationMode>("visual-audio");
   const blindNavigationRef = useRef(false);
   const audioManagerRef = useRef<AudioManager | null>(null);
@@ -158,8 +166,16 @@ export default function EchoGame() {
   const [cooldownLeft, setCooldownLeft] = useState(0);
   const [debug, setDebug] = useState(false);
   const [debugTrigger, setDebugTrigger] = useState("Waiting for play");
-  const [muted, setMuted] = useState(false);
-  const [volume, setVolume] = useState(0.45);
+  const [muted, setMuted] = useState(!DEFAULT_AUDIO_SETTINGS.masterEnabled);
+  const [volume, setVolume] = useState(DEFAULT_AUDIO_SETTINGS.masterVolume);
+  const [navigationAudioEnabled, setNavigationAudioEnabled] = useState(
+    DEFAULT_AUDIO_SETTINGS.navigationEnabled,
+  );
+  const [ambientAudioEnabled, setAmbientAudioEnabled] = useState(
+    DEFAULT_AUDIO_SETTINGS.ambientEnabled,
+  );
+  const [audioSettingsLoaded, setAudioSettingsLoaded] = useState(false);
+  const [pausePanel, setPausePanel] = useState<PausePanel>("menu");
   const [audioNavigationMode, setAudioNavigationMode] =
     useState<AudioNavigationMode>("visual-audio");
   const [audioInitialized, setAudioInitialized] = useState(false);
@@ -197,6 +213,8 @@ export default function EchoGame() {
     });
     manager.setEnabled(!mutedRef.current);
     manager.setMasterVolume(volumeRef.current);
+    manager.setNavigationEnabled(navigationAudioRef.current);
+    manager.setAmbientEnabled(ambientAudioRef.current);
     manager.updateListenerFromPlayer(playerRef.current, "idle");
     audioManagerRef.current = manager;
     return () => {
@@ -205,11 +223,57 @@ export default function EchoGame() {
     };
   }, []);
 
+  useEffect(() => {
+    const loadTimer = window.setTimeout(() => {
+      let settings = DEFAULT_AUDIO_SETTINGS;
+      try {
+        settings = parseAudioSettings(window.localStorage.getItem(AUDIO_SETTINGS_STORAGE_KEY));
+      } catch {
+        settings = { ...DEFAULT_AUDIO_SETTINGS };
+      }
+
+      mutedRef.current = !settings.masterEnabled;
+      volumeRef.current = settings.masterVolume;
+      navigationAudioRef.current = settings.navigationEnabled;
+      ambientAudioRef.current = settings.ambientEnabled;
+      setMuted(!settings.masterEnabled);
+      setVolume(settings.masterVolume);
+      setNavigationAudioEnabled(settings.navigationEnabled);
+      setAmbientAudioEnabled(settings.ambientEnabled);
+      const manager = audioManagerRef.current;
+      manager?.setEnabled(settings.masterEnabled);
+      manager?.setMasterVolume(settings.masterVolume);
+      manager?.setNavigationEnabled(settings.navigationEnabled);
+      manager?.setAmbientEnabled(settings.ambientEnabled);
+      setAudioSettingsLoaded(true);
+    }, 0);
+    return () => window.clearTimeout(loadTimer);
+  }, []);
+
+  useEffect(() => {
+    if (!audioSettingsLoaded) return;
+    try {
+      window.localStorage.setItem(
+        AUDIO_SETTINGS_STORAGE_KEY,
+        JSON.stringify({
+          masterEnabled: !muted,
+          masterVolume: volume,
+          navigationEnabled: navigationAudioEnabled,
+          ambientEnabled: ambientAudioEnabled,
+        }),
+      );
+    } catch {
+      // Settings still remain active for the current page session.
+    }
+  }, [ambientAudioEnabled, audioSettingsLoaded, muted, navigationAudioEnabled, volume]);
+
   const initializeAudio = useCallback(() => {
     const manager = audioManagerRef.current;
     if (!manager) return false;
     manager.setEnabled(!mutedRef.current);
     manager.setMasterVolume(volumeRef.current);
+    manager.setNavigationEnabled(navigationAudioRef.current);
+    manager.setAmbientEnabled(ambientAudioRef.current);
     const initialized = manager.initialize();
     if (initialized) setAudioInitialized(true);
     return initialized;
@@ -257,7 +321,7 @@ export default function EchoGame() {
   const playWallProximityPlan = useCallback(
     (cuePlan: WallProximityPlan, now: number) => {
       cancelGameplaySequence(false);
-      if (mutedRef.current) {
+      if (mutedRef.current || !navigationAudioRef.current) {
         setAudioPriority("NONE");
         setAudioOutput("NONE");
         return;
@@ -268,7 +332,13 @@ export default function EchoGame() {
       const sequence = navigationSequenceRef.current;
       for (const cue of cuePlan.events) {
         const timer = window.setTimeout(() => {
-          if (navigationSequenceRef.current !== sequence) return;
+          if (
+            navigationSequenceRef.current !== sequence ||
+            gameStateRef.current !== "PLAYING" ||
+            !navigationAudioRef.current
+          ) {
+            return;
+          }
           audioManagerRef.current?.playGameplayCue({
             family: "WALL",
             direction: cue.direction,
@@ -293,7 +363,7 @@ export default function EchoGame() {
   const playEchoRoute = useCallback(
     (directions: CardinalDirection[], now: number, startDelayMs = 0) => {
       cancelGameplaySequence(false);
-      if (mutedRef.current || directions.length === 0) {
+      if (mutedRef.current || !navigationAudioRef.current || directions.length === 0) {
         setAudioPriority("NONE");
         setAudioOutput("NONE");
         return;
@@ -310,7 +380,13 @@ export default function EchoGame() {
       const sequence = navigationSequenceRef.current;
       directions.forEach((direction, index) => {
         const timer = window.setTimeout(() => {
-          if (navigationSequenceRef.current !== sequence) return;
+          if (
+            navigationSequenceRef.current !== sequence ||
+            gameStateRef.current !== "PLAYING" ||
+            !navigationAudioRef.current
+          ) {
+            return;
+          }
           audioManagerRef.current?.playGameplayCue({
             family: "ECHO",
             direction,
@@ -382,6 +458,29 @@ export default function EchoGame() {
       return nextMuted;
     });
   }, [cancelGameplaySequence, initializeAudio]);
+
+  const handleNavigationAudioToggle = useCallback(() => {
+    setNavigationAudioEnabled((current) => {
+      const nextEnabled = !current;
+      navigationAudioRef.current = nextEnabled;
+      audioManagerRef.current?.setNavigationEnabled(nextEnabled);
+      if (!nextEnabled) cancelGameplaySequence();
+      return nextEnabled;
+    });
+  }, [cancelGameplaySequence]);
+
+  const handleAmbientAudioToggle = useCallback(() => {
+    setAmbientAudioEnabled((current) => {
+      const nextEnabled = !current;
+      ambientAudioRef.current = nextEnabled;
+      audioManagerRef.current?.setAmbientEnabled(nextEnabled);
+      if (nextEnabled && !mutedRef.current && gameStateRef.current === "PLAYING") {
+        initializeAudio();
+        startAmbient();
+      }
+      return nextEnabled;
+    });
+  }, [initializeAudio, startAmbient]);
 
   const handleAudioNavigationMode = useCallback(
     (nextMode: AudioNavigationMode) => {
@@ -461,6 +560,7 @@ export default function EchoGame() {
         (collision) => now - collision.time < 30_000,
       );
       ripplesRef.current.push({ x: attemptedX, y: attemptedY, startedAt: now });
+      if (mutedRef.current || !navigationAudioRef.current) return;
       cancelGameplaySequence(false);
       wallSuppressedUntilRef.current = Math.max(wallSuppressedUntilRef.current, now + 430);
       audioPriorityRef.current = { priority: "COLLISION", until: now + 150 };
@@ -673,12 +773,14 @@ export default function EchoGame() {
   const pauseGame = useCallback(() => {
     if (gameStateRef.current !== "PLAYING") return;
     pausedAtRef.current = performance.now();
+    setPausePanel("menu");
     keysRef.current.clear();
     pendingHintRef.current?.abort();
     pendingHintRef.current = null;
     cancelGameplaySequence();
     wallSchedulerRef.current.reset();
     stopAmbient();
+    setCurrentCollision("NONE");
     setGuideStatus("quiet");
     transitionTo("PAUSED");
   }, [cancelGameplaySequence, stopAmbient, transitionTo]);
@@ -734,6 +836,7 @@ export default function EchoGame() {
     lastTelemetryRef.current = now;
     lastAgentCheckRef.current = now;
     wallSchedulerRef.current.reset();
+    setPausePanel("menu");
     transitionTo("PLAYING");
     if (!mutedRef.current) {
       initializeAudio();
@@ -743,9 +846,25 @@ export default function EchoGame() {
   }, [initializeAudio, startAmbient, transitionTo]);
 
   const restartGame = useCallback(() => {
+    setPausePanel("menu");
     initializeRun(performance.now());
     transitionTo("PLAYING");
   }, [initializeRun, transitionTo]);
+
+  const returnToMainMenu = useCallback(() => {
+    if (gameStateRef.current !== "PAUSED") return;
+    pendingHintRef.current?.abort();
+    pendingHintRef.current = null;
+    keysRef.current.clear();
+    cancelGameplaySequence();
+    wallSchedulerRef.current.reset();
+    stopAmbient();
+    pausedAtRef.current = 0;
+    setCurrentCollision("NONE");
+    setGuideStatus("quiet");
+    setPausePanel("menu");
+    transitionTo("MENU");
+  }, [cancelGameplaySequence, stopAmbient, transitionTo]);
 
   const completeGame = useCallback(
     (now: number) => {
@@ -805,14 +924,14 @@ export default function EchoGame() {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      if (target?.matches("button, input, summary, select, textarea")) return;
       const key = event.key.toLowerCase();
-      if ((key === "escape" || key === "p") && !event.repeat) {
+      if (key === "escape" && !event.repeat) {
         if (gameStateRef.current === "PLAYING") pauseGame();
         else if (gameStateRef.current === "PAUSED") resumeGame();
         event.preventDefault();
         return;
       }
+      if (target?.matches("button, input, summary, select, textarea")) return;
       if (gameStateRef.current !== "PLAYING") return;
       if (["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(key)) {
         event.preventDefault();
@@ -1310,10 +1429,10 @@ export default function EchoGame() {
             </div>
           )}
 
-          {audioNavigationMode === "audio-first" && muted && (
+          {audioNavigationMode === "audio-first" && (muted || !navigationAudioEnabled) && (
             <div className="audio-first-warning" role="alert">
-              <strong>Audio is off.</strong>
-              <span>Audio-First is intended for headphone use.</span>
+              <strong>Directional audio unavailable.</strong>
+              <span>Navigation audio is required for audio-first play.</span>
             </div>
           )}
 
@@ -1368,20 +1487,115 @@ export default function EchoGame() {
           )}
 
           {gameState === "PAUSED" && (
-            <div className="screen-overlay pause-screen" role="dialog" aria-modal="true">
-              <div className="victory-copy">
-                <p className="eyebrow">Game paused</p>
-                <h2>The maze is holding still.</h2>
-                <p className="victory-lead">Movement, Echo, audio cues, and exploration time are paused.</p>
-                <div className="pause-actions">
-                  <button className="primary-button" type="button" onClick={resumeGame}>
-                    Resume <span aria-hidden="true">→</span>
-                  </button>
-                  <button className="text-button" type="button" onClick={restartGame}>
-                    Restart
-                  </button>
+            <div
+              className="screen-overlay pause-screen"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby={pausePanel === "menu" ? "pause-title" : "audio-settings-title"}
+            >
+              {pausePanel === "menu" ? (
+                <div className="victory-copy pause-copy">
+                  <p className="eyebrow">The maze is holding still</p>
+                  <h2 id="pause-title">PAUSED</h2>
+                  <p className="victory-lead">
+                    Movement, Echo, navigation cues, and exploration time are paused.
+                  </p>
+                  <div className="pause-menu-actions">
+                    <button className="primary-button" type="button" onClick={resumeGame}>
+                      RESUME <span aria-hidden="true">→</span>
+                    </button>
+                    <button className="secondary-button" type="button" onClick={restartGame}>
+                      RESTART
+                    </button>
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      onClick={() => setPausePanel("audio-settings")}
+                    >
+                      AUDIO SETTINGS
+                    </button>
+                    <button className="text-button pause-main-menu" type="button" onClick={returnToMainMenu}>
+                      MAIN MENU
+                    </button>
+                  </div>
+                  <p className="pause-shortcut"><kbd>ESC</kbd> Resume</p>
                 </div>
-              </div>
+              ) : (
+                <div className="audio-settings-copy">
+                  <p className="eyebrow">Player audio</p>
+                  <h2 id="audio-settings-title">AUDIO SETTINGS</h2>
+                  <div className="player-audio-settings">
+                    <div className="audio-setting-row">
+                      <div>
+                        <strong>Master Audio</strong>
+                        <span>All game sound</span>
+                      </div>
+                      <button
+                        className="setting-toggle"
+                        type="button"
+                        aria-pressed={!muted}
+                        onClick={handleAudioToggle}
+                      >
+                        {muted ? "OFF" : "ON"}
+                      </button>
+                    </div>
+                    <label className="audio-volume-setting" htmlFor="pause-master-volume">
+                      <span>Master Volume</span>
+                      <output htmlFor="pause-master-volume">{Math.round(volume * 100)}%</output>
+                      <input
+                        id="pause-master-volume"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value={Math.round(volume * 100)}
+                        onChange={(event) => setVolume(Number(event.target.value) / 100)}
+                      />
+                    </label>
+                    <div className="audio-setting-row">
+                      <div>
+                        <strong>Navigation Audio</strong>
+                        <span>Echo route, walls, and collisions</span>
+                      </div>
+                      <button
+                        className="setting-toggle"
+                        type="button"
+                        aria-pressed={navigationAudioEnabled}
+                        onClick={handleNavigationAudioToggle}
+                      >
+                        {navigationAudioEnabled ? "ON" : "OFF"}
+                      </button>
+                    </div>
+                    {!navigationAudioEnabled && (
+                      <p className="navigation-audio-warning" role="alert">
+                        Navigation audio is required for audio-first play.
+                      </p>
+                    )}
+                    <div className="audio-setting-row">
+                      <div>
+                        <strong>Ambient Audio</strong>
+                        <span>Quiet atmospheric room tone</span>
+                      </div>
+                      <button
+                        className="setting-toggle"
+                        type="button"
+                        aria-pressed={ambientAudioEnabled}
+                        onClick={handleAmbientAudioToggle}
+                      >
+                        {ambientAudioEnabled ? "ON" : "OFF"}
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    className="secondary-button audio-settings-back"
+                    type="button"
+                    onClick={() => setPausePanel("menu")}
+                  >
+                    BACK TO PAUSE
+                  </button>
+                  <p className="pause-shortcut"><kbd>ESC</kbd> Resume game</p>
+                </div>
+              )}
             </div>
           )}
 
@@ -1456,6 +1670,7 @@ export default function EchoGame() {
           )}
           <span><kbd>WASD</kbd> Move</span>
           <span><kbd>SPACE</kbd> Echo</span>
+          <span><kbd>ESC</kbd> Pause</span>
         </div>
       </footer>
 

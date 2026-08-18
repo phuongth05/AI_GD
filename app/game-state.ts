@@ -4,7 +4,7 @@ const ALLOWED_TRANSITIONS: Record<GameState, readonly GameState[]> = {
   MENU: ["TUTORIAL", "PLAYING"],
   TUTORIAL: ["PLAYING"],
   PLAYING: ["PAUSED", "VICTORY"],
-  PAUSED: ["PLAYING"],
+  PAUSED: ["PLAYING", "MENU"],
   VICTORY: ["PLAYING"],
 };
 

@@ -124,6 +124,8 @@ export class AudioManager {
   private navigationVoices = new Set<ToneSource>();
   private ambient: { oscillator: OscillatorNode; gain: GainNode } | null = null;
   private enabled = true;
+  private navigationEnabled = true;
+  private ambientEnabled = true;
   private masterVolume = 0.45;
   private gameplayPriority: GameplayAudioPriority = "NONE";
   private facing: Exclude<FacingDirection, "idle"> = "east";
@@ -172,7 +174,7 @@ export class AudioManager {
     const masterGain = context.createGain();
     const navigationGain = context.createGain();
     masterGain.gain.value = this.enabled ? this.masterVolume : 0;
-    navigationGain.gain.value = 1;
+    navigationGain.gain.value = this.navigationEnabled ? 1 : 0;
     navigationGain.connect(masterGain);
     masterGain.connect(context.destination);
     this.context = context;
@@ -192,6 +194,26 @@ export class AudioManager {
       this.context.currentTime,
       0.025,
     );
+    if (!enabled) {
+      this.cancelGameplayCues();
+      this.stopAmbient();
+    }
+  }
+
+  setNavigationEnabled(enabled: boolean): void {
+    this.navigationEnabled = enabled;
+    if (this.context && this.navigationGain) {
+      this.navigationGain.gain.setTargetAtTime(
+        enabled ? 1 : 0,
+        this.context.currentTime,
+        0.022,
+      );
+    }
+    if (!enabled) this.cancelGameplayCues();
+  }
+
+  setAmbientEnabled(enabled: boolean): void {
+    this.ambientEnabled = enabled;
     if (!enabled) this.stopAmbient();
   }
 
@@ -317,7 +339,9 @@ export class AudioManager {
   }
 
   playGameplayCue(options: GameplayCueOptions): boolean {
-    if (!this.context || !this.navigationGain || !this.enabled) return false;
+    if (!this.context || !this.navigationGain || !this.enabled || !this.navigationEnabled) {
+      return false;
+    }
     const acoustics = getGameplayCueAcoustics(options);
     const source = this.createToneSource({
       frequency: acoustics.frequency,
@@ -413,7 +437,15 @@ export class AudioManager {
   }
 
   startAmbient(): void {
-    if (!this.context || !this.masterGain || !this.enabled || this.ambient) return;
+    if (
+      !this.context ||
+      !this.masterGain ||
+      !this.enabled ||
+      !this.ambientEnabled ||
+      this.ambient
+    ) {
+      return;
+    }
     const oscillator = this.context.createOscillator();
     const gain = this.context.createGain();
     oscillator.type = "sine";

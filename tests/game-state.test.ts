@@ -21,6 +21,11 @@ test("pause is reversible only from active play", () => {
   assert.equal(canTransitionGameState("VICTORY", "PAUSED"), false);
 });
 
+test("the pause menu can return to the main menu", () => {
+  assert.equal(canTransitionGameState("PAUSED", "MENU"), true);
+  assert.equal(canTransitionGameState("PLAYING", "MENU"), false);
+});
+
 test("blocks hidden gameplay transitions", () => {
   assert.equal(canTransitionGameState("MENU", "VICTORY"), false);
   assert.equal(canTransitionGameState("TUTORIAL", "VICTORY"), false);
