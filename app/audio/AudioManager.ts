@@ -42,6 +42,34 @@ export interface GameplayCueAcoustics {
   pan: number;
 }
 
+export interface ExitProximityAcoustics {
+  active: boolean;
+  closeness: number;
+  gain: number;
+  frequency: number;
+  pulseRate: number;
+}
+
+export const EXIT_PROXIMITY_RADIUS_CELLS = 3.5;
+
+/** A centered, non-directional signal that only exists close to the exit. */
+export function getExitProximityAcoustics(
+  distanceCells: number,
+  radiusCells = EXIT_PROXIMITY_RADIUS_CELLS,
+): ExitProximityAcoustics {
+  const radius = Math.max(0.1, radiusCells);
+  const distance = Math.max(0, distanceCells);
+  const active = distance < radius;
+  const closeness = active ? Math.max(0, Math.min(1, 1 - distance / radius)) : 0;
+  return {
+    active,
+    closeness,
+    gain: active ? 0.002 + closeness * 0.006 : 0,
+    frequency: 430 + closeness * 30,
+    pulseRate: 0.48 + closeness * 0.32,
+  };
+}
+
 /** Deterministic cardinal grammar shared by runtime audio and tests. */
 export function getGameplayCueAcoustics(
   options: GameplayCueOptions,
@@ -108,6 +136,17 @@ interface AudioManagerOptions {
   onAvailabilityChanged?: (available: boolean) => void;
 }
 
+interface ExitProximityVoice {
+  primary: OscillatorNode;
+  harmonic: OscillatorNode;
+  primaryGain: GainNode;
+  harmonicGain: GainNode;
+  mixGain: GainNode;
+  pulse: OscillatorNode;
+  pulseDepth: GainNode;
+  targetGain: number;
+}
+
 const DIRECTION_YAWS: Record<Exclude<FacingDirection, "idle">, number> = {
   east: 0,
   south: Math.PI / 2,
@@ -127,6 +166,7 @@ export class AudioManager {
   private masterGain: GainNode | null = null;
   private navigationGain: GainNode | null = null;
   private navigationVoices = new Set<ToneSource>();
+  private exitProximity: ExitProximityVoice | null = null;
   private ambient: { oscillator: OscillatorNode; gain: GainNode } | null = null;
   private enabled = true;
   private navigationEnabled = true;
@@ -259,6 +299,7 @@ export class AudioManager {
     );
     if (!enabled) {
       this.cancelGameplayCues();
+      this.stopExitProximity();
       this.stopAmbient();
     }
   }
@@ -272,7 +313,10 @@ export class AudioManager {
         0.022,
       );
     }
-    if (!enabled) this.cancelGameplayCues();
+    if (!enabled) {
+      this.cancelGameplayCues();
+      this.stopExitProximity();
+    }
   }
 
   setAmbientEnabled(enabled: boolean): void {
@@ -292,18 +336,21 @@ export class AudioManager {
 
   setGameplayPriority(priority: GameplayAudioPriority): void {
     this.gameplayPriority = priority;
-    if (!this.context || !this.ambient) return;
-    const ambientLevel =
-      priority === "COLLISION" || priority === "ECHO"
-        ? 0.0015
-        : priority === "WALL"
-          ? 0.0035
-          : 0.006;
-    this.ambient.gain.gain.setTargetAtTime(
-      ambientLevel,
-      this.context.currentTime,
-      0.035,
-    );
+    if (!this.context) return;
+    if (this.ambient) {
+      const ambientLevel =
+        priority === "COLLISION" || priority === "ECHO"
+          ? 0.0015
+          : priority === "WALL"
+            ? 0.0035
+            : 0.006;
+      this.ambient.gain.gain.setTargetAtTime(
+        ambientLevel,
+        this.context.currentTime,
+        0.035,
+      );
+    }
+    if (this.exitProximity) this.applyExitProximityLevel(this.exitProximity, 0.06);
   }
 
   createToneSource(options: ToneSourceOptions): ToneSource | null {
@@ -449,6 +496,82 @@ export class AudioManager {
     this.navigationVoices.clear();
   }
 
+  updateExitProximity(distanceCells: number): void {
+    const acoustics = getExitProximityAcoustics(distanceCells);
+    if (
+      !acoustics.active ||
+      !this.context ||
+      !this.navigationGain ||
+      !this.enabled ||
+      !this.navigationEnabled
+    ) {
+      this.stopExitProximity();
+      return;
+    }
+
+    let voice = this.exitProximity;
+    if (!voice) {
+      const primary = this.context.createOscillator();
+      const harmonic = this.context.createOscillator();
+      const primaryGain = this.context.createGain();
+      const harmonicGain = this.context.createGain();
+      const mixGain = this.context.createGain();
+      const pulse = this.context.createOscillator();
+      const pulseDepth = this.context.createGain();
+      primary.type = "sine";
+      harmonic.type = "sine";
+      pulse.type = "sine";
+      primaryGain.gain.value = 0.74;
+      harmonicGain.gain.value = 0.26;
+      mixGain.gain.value = 0;
+      pulseDepth.gain.value = 0;
+      primary.connect(primaryGain).connect(mixGain);
+      harmonic.connect(harmonicGain).connect(mixGain);
+      pulse.connect(pulseDepth).connect(mixGain.gain);
+      mixGain.connect(this.navigationGain);
+      primary.start();
+      harmonic.start();
+      pulse.start();
+      voice = {
+        primary,
+        harmonic,
+        primaryGain,
+        harmonicGain,
+        mixGain,
+        pulse,
+        pulseDepth,
+        targetGain: 0,
+      };
+      this.exitProximity = voice;
+    }
+
+    const at = this.context.currentTime;
+    voice.targetGain = acoustics.gain;
+    voice.primary.frequency.setTargetAtTime(acoustics.frequency, at, 0.12);
+    voice.harmonic.frequency.setTargetAtTime(acoustics.frequency * 1.5, at, 0.12);
+    voice.pulse.frequency.setTargetAtTime(acoustics.pulseRate, at, 0.18);
+    this.applyExitProximityLevel(voice, 0.16);
+  }
+
+  stopExitProximity(fadeSeconds = 0.12): void {
+    if (!this.exitProximity || !this.context) return;
+    const voice = this.exitProximity;
+    this.exitProximity = null;
+    const at = this.context.currentTime;
+    voice.mixGain.gain.cancelScheduledValues(at);
+    voice.pulseDepth.gain.cancelScheduledValues(at);
+    voice.mixGain.gain.setTargetAtTime(0, at, fadeSeconds);
+    voice.pulseDepth.gain.setTargetAtTime(0, at, fadeSeconds);
+    const stopAt = at + fadeSeconds * 4;
+    for (const oscillator of [voice.primary, voice.harmonic, voice.pulse]) {
+      try {
+        oscillator.stop(stopAt);
+      } catch {
+        // A simultaneous state change may already have stopped the layer.
+      }
+    }
+  }
+
   updateListenerFromPlayer(
     player: { x: number; y: number },
     direction: FacingDirection,
@@ -532,6 +655,7 @@ export class AudioManager {
 
   dispose(): void {
     this.cancelGameplayCues(0.005);
+    this.stopExitProximity(0.005);
     this.stopAmbient();
     const context = this.context;
     if (context) context.onstatechange = null;
@@ -543,6 +667,20 @@ export class AudioManager {
 
   private reportAvailability(available: boolean): void {
     this.onAvailabilityChanged?.(available);
+  }
+
+  private applyExitProximityLevel(voice: ExitProximityVoice, smoothing: number): void {
+    if (!this.context) return;
+    const ducking =
+      this.gameplayPriority === "COLLISION" || this.gameplayPriority === "ECHO"
+        ? 0.28
+        : this.gameplayPriority === "WALL"
+          ? 0.55
+          : 1;
+    const level = voice.targetGain * ducking;
+    const at = this.context.currentTime;
+    voice.mixGain.gain.setTargetAtTime(level, at, smoothing);
+    voice.pulseDepth.gain.setTargetAtTime(level * 0.28, at, smoothing);
   }
 
   private startToneSource(source: ToneSource): void {

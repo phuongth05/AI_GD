@@ -372,6 +372,7 @@ export default function EchoGame() {
     navigationTimersRef.current = [];
     audioManagerRef.current?.cancelGameplayCues();
     if (clearHud) {
+      audioManagerRef.current?.stopExitProximity();
       audioPriorityRef.current = { priority: "NONE", until: -Infinity };
       setAudioPriority("NONE");
       setAudioOutput("NONE");
@@ -1368,6 +1369,9 @@ export default function EchoGame() {
 
         if (now - lastWallAnalysisRef.current >= WALL_ANALYSIS_INTERVAL) {
           const walls = detectNearbyWalls(player, isWall);
+          audioManagerRef.current?.updateExitProximity(
+            Math.hypot(EXIT.x + 0.5 - player.x, EXIT.y + 0.5 - player.y),
+          );
           nearbyWallsRef.current = walls;
           setNearbyWalls(walls);
           const wallPlan = wallSchedulerRef.current.next(
