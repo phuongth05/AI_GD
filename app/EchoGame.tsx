@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { AudioManager, type FacingDirection } from "./audio/AudioManager";
 import {
   COLS,
   EXIT,
@@ -101,8 +102,7 @@ export default function EchoGame() {
   const reducedMotionRef = useRef(false);
   const mutedRef = useRef(false);
   const volumeRef = useRef(0.45);
-  const audioRef = useRef<AudioContext | null>(null);
-  const ambientRef = useRef<{ oscillator: OscillatorNode; gain: GainNode } | null>(null);
+  const audioManagerRef = useRef<AudioManager | null>(null);
 
   const [phase, setPhase] = useState<GamePhase>("intro");
   const [hint, setHint] = useState<AgentHint>({
@@ -117,6 +117,14 @@ export default function EchoGame() {
   const [debugTrigger, setDebugTrigger] = useState("Waiting for play");
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(0.45);
+  const [audioInitialized, setAudioInitialized] = useState(false);
+  const [audioDebug, setAudioDebug] = useState({
+    x: SPAWN.x + 0.5,
+    z: SPAWN.y + 0.5,
+    direction: "idle" as FacingDirection,
+    facing: "east" as Exclude<FacingDirection, "idle">,
+    spatializer: "HRTF" as "HRTF" | "stereo" | "center",
+  });
   const [stats, setStats] = useState({
     duration: 0,
     echoes: 0,
@@ -129,14 +137,28 @@ export default function EchoGame() {
     setPhase(next);
   }, []);
 
-  const ensureAudio = useCallback(() => {
-    if (typeof window === "undefined") return null;
-    if (!audioRef.current) {
-      const AudioContextClass = window.AudioContext;
-      audioRef.current = new AudioContextClass();
-    }
-    if (audioRef.current.state === "suspended") void audioRef.current.resume();
-    return audioRef.current;
+  useEffect(() => {
+    const manager = new AudioManager({
+      onInitialized: () => setAudioInitialized(true),
+    });
+    manager.setEnabled(!mutedRef.current);
+    manager.setMasterVolume(volumeRef.current);
+    manager.updateListenerFromPlayer(playerRef.current, "idle");
+    audioManagerRef.current = manager;
+    return () => {
+      manager.dispose();
+      if (audioManagerRef.current === manager) audioManagerRef.current = null;
+    };
+  }, []);
+
+  const initializeAudio = useCallback(() => {
+    const manager = audioManagerRef.current;
+    if (!manager) return false;
+    manager.setEnabled(!mutedRef.current);
+    manager.setMasterVolume(volumeRef.current);
+    const initialized = manager.initialize();
+    if (initialized) setAudioInitialized(true);
+    return initialized;
   }, []);
 
   const tone = useCallback(
@@ -147,51 +169,62 @@ export default function EchoGame() {
       type: OscillatorType = "sine",
       endFrequency?: number,
     ) => {
-      if (mutedRef.current) return;
-      const audio = ensureAudio();
-      if (!audio) return;
-      const oscillator = audio.createOscillator();
-      const gainNode = audio.createGain();
-      oscillator.type = type;
-      oscillator.frequency.setValueAtTime(frequency, audio.currentTime);
-      if (endFrequency) {
-        oscillator.frequency.exponentialRampToValueAtTime(
-          endFrequency,
-          audio.currentTime + duration,
-        );
-      }
-      gainNode.gain.setValueAtTime(0.0001, audio.currentTime);
-      gainNode.gain.exponentialRampToValueAtTime(
-        Math.max(0.0001, gainAmount * volumeRef.current),
-        audio.currentTime + 0.015,
-      );
-      gainNode.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + duration);
-      oscillator.connect(gainNode).connect(audio.destination);
-      oscillator.start();
-      oscillator.stop(audio.currentTime + duration + 0.02);
+      audioManagerRef.current?.playTone({
+        frequency,
+        duration,
+        gain: gainAmount,
+        type,
+        endFrequency,
+      });
     },
-    [ensureAudio],
+    [],
   );
 
   const startAmbient = useCallback(() => {
-    if (mutedRef.current || ambientRef.current) return;
-    const audio = ensureAudio();
-    if (!audio) return;
-    const oscillator = audio.createOscillator();
-    const gainNode = audio.createGain();
-    oscillator.type = "sine";
-    oscillator.frequency.value = 54;
-    gainNode.gain.value = 0.006 * volumeRef.current;
-    oscillator.connect(gainNode).connect(audio.destination);
-    oscillator.start();
-    ambientRef.current = { oscillator, gain: gainNode };
-  }, [ensureAudio]);
+    audioManagerRef.current?.startAmbient();
+  }, []);
 
   const stopAmbient = useCallback(() => {
-    if (!ambientRef.current) return;
-    ambientRef.current.oscillator.stop();
-    ambientRef.current = null;
+    audioManagerRef.current?.stopAmbient();
   }, []);
+
+  const handleAudioToggle = useCallback(() => {
+    setMuted((current) => {
+      const nextMuted = !current;
+      mutedRef.current = nextMuted;
+      const manager = audioManagerRef.current;
+      if (!nextMuted) {
+        manager?.setEnabled(true);
+        initializeAudio();
+        if (phaseRef.current === "playing") manager?.startAmbient();
+      } else {
+        manager?.setEnabled(false);
+      }
+      return nextMuted;
+    });
+  }, [initializeAudio]);
+
+  const handleTestAudio = useCallback(() => {
+    mutedRef.current = false;
+    setMuted(false);
+    const manager = audioManagerRef.current;
+    if (!manager) return;
+    manager.setEnabled(true);
+    manager.setMasterVolume(volumeRef.current);
+    if (!initializeAudio()) return;
+    manager.updateListenerFromPlayer(
+      playerRef.current,
+      telemetryRef.current.movementDirection,
+    );
+    manager.testSpatialAudio();
+    setAudioDebug({
+      x: playerRef.current.x,
+      z: playerRef.current.y,
+      direction: telemetryRef.current.movementDirection,
+      facing: manager.currentFacingDirection,
+      spatializer: manager.spatializer,
+    });
+  }, [initializeAudio]);
 
   const canOccupy = useCallback((x: number, y: number): boolean => {
     const minX = Math.floor(x - PLAYER_RADIUS);
@@ -346,9 +379,18 @@ export default function EchoGame() {
     setDebugTrigger("No trigger yet");
     setCooldownLeft(0);
     setGamePhase("playing");
+    initializeAudio();
+    audioManagerRef.current?.updateListenerFromPlayer(playerRef.current, "idle");
+    setAudioDebug({
+      x: playerRef.current.x,
+      z: playerRef.current.y,
+      direction: "idle",
+      facing: audioManagerRef.current?.currentFacingDirection ?? "east",
+      spatializer: audioManagerRef.current?.spatializer ?? "HRTF",
+    });
     startAmbient();
     window.setTimeout(() => canvasRef.current?.focus(), 0);
-  }, [setGamePhase, startAmbient]);
+  }, [initializeAudio, setGamePhase, startAmbient]);
 
   useEffect(() => {
     debugRef.current = debug;
@@ -356,19 +398,14 @@ export default function EchoGame() {
 
   useEffect(() => {
     mutedRef.current = muted;
+    audioManagerRef.current?.setEnabled(!muted);
     if (muted) stopAmbient();
-    else if (phaseRef.current === "playing") startAmbient();
-  }, [muted, startAmbient, stopAmbient]);
+    else if (phaseRef.current === "playing" && audioInitialized) startAmbient();
+  }, [audioInitialized, muted, startAmbient, stopAmbient]);
 
   useEffect(() => {
     volumeRef.current = volume;
-    if (ambientRef.current && audioRef.current) {
-      ambientRef.current.gain.gain.setTargetAtTime(
-        0.006 * volume,
-        audioRef.current.currentTime,
-        0.05,
-      );
-    }
+    audioManagerRef.current?.setMasterVolume(volume);
   }, [volume]);
 
   useEffect(() => {
@@ -471,6 +508,11 @@ export default function EchoGame() {
           telemetryRef.current.movementDirection = "idle";
         }
 
+        audioManagerRef.current?.updateListenerFromPlayer(
+          player,
+          telemetryRef.current.movementDirection,
+        );
+
         if (now - lastTelemetryRef.current > 500) {
           const cell = worldToCell(player);
           const pathDistance = Math.max(0, shortestPath(cell).length - 1);
@@ -502,6 +544,14 @@ export default function EchoGame() {
             lastProximityToneRef.current = now;
             tone(520 + (7 - pathDistance) * 25, 0.22, 0.018, "sine", 620);
           }
+          const manager = audioManagerRef.current;
+          setAudioDebug({
+            x: player.x,
+            z: player.y,
+            direction: telemetry.movementDirection,
+            facing: manager?.currentFacingDirection ?? "east",
+            spatializer: manager?.spatializer ?? "HRTF",
+          });
           lastTelemetryRef.current = now;
         }
 
@@ -690,7 +740,6 @@ export default function EchoGame() {
     return () => {
       pendingHintRef.current?.abort();
       stopAmbient();
-      void audioRef.current?.close();
     };
   }, [stopAmbient]);
 
@@ -718,16 +767,17 @@ export default function EchoGame() {
           </div>
         </div>
         <div className="audio-controls" aria-label="Audio controls">
+          <span className="headphone-label">Headphones recommended</span>
           <button
             className="text-button"
             type="button"
-            aria-pressed={muted}
-            onClick={() => setMuted((value) => !value)}
+            aria-pressed={!muted}
+            onClick={handleAudioToggle}
           >
-            {muted ? "Sound off" : "Sound on"}
+            {muted ? "Audio Off" : "Audio On"}
           </button>
           <label className="volume-control">
-            <span>Volume</span>
+            <span>Master Volume</span>
             <input
               type="range"
               min="0"
@@ -735,9 +785,12 @@ export default function EchoGame() {
               step="0.05"
               value={volume}
               onChange={(event) => setVolume(Number(event.target.value))}
-              aria-label="Game volume"
+              aria-label="Master audio volume"
             />
           </label>
+          <button className="test-audio-button" type="button" onClick={handleTestAudio}>
+            Test Audio
+          </button>
         </div>
       </header>
 
@@ -853,6 +906,15 @@ export default function EchoGame() {
           Debug visibility
         </label>
         <p>Agent trigger: {debugTrigger}</p>
+        <div className="developer-audio-readout">
+          <strong>Spatial audio</strong>
+          <p>Audio initialized: {audioInitialized ? "true" : "false"}</p>
+          <p>Headphones recommended</p>
+          <p>Listener: x {audioDebug.x.toFixed(2)} / z {audioDebug.z.toFixed(2)}</p>
+          <p>Player direction: {audioDebug.direction}</p>
+          <p>Listener facing: {audioDebug.facing}</p>
+          <p>Spatializer: {audioDebug.spatializer}</p>
+        </div>
       </details>
     </main>
   );

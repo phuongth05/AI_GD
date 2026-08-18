@@ -127,7 +127,9 @@ canvas:focus-visible {
 .audio-controls {
   display: flex;
   align-items: center;
-  gap: 20px;
+  justify-content: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
 .text-button,
@@ -145,6 +147,30 @@ canvas:focus-visible {
 }
 
 .text-button:hover {
+  color: var(--cyan-bright);
+}
+
+.headphone-label {
+  color: #70888b;
+  font-size: 0.62rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.test-audio-button {
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid rgba(150, 238, 244, 0.2);
+  background: rgba(150, 238, 244, 0.035);
+  color: #a9c6c8;
+  cursor: pointer;
+  font-size: 0.68rem;
+  letter-spacing: 0.04em;
+}
+
+.test-audio-button:hover {
+  border-color: rgba(150, 238, 244, 0.46);
   color: var(--cyan-bright);
 }
 
@@ -554,7 +580,7 @@ kbd {
   z-index: 5;
   right: 12px;
   bottom: 10px;
-  width: 176px;
+  width: 224px;
   padding: 7px 9px;
   border: 1px solid rgba(155, 217, 224, 0.1);
   background: rgba(5, 8, 11, 0.88);
@@ -579,6 +605,19 @@ kbd {
   line-height: 1.35;
 }
 
+.developer-audio-readout {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(155, 217, 224, 0.1);
+}
+
+.developer-audio-readout strong {
+  color: #9ab3b6;
+  font-weight: 620;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
 @keyframes hint-in {
   from { opacity: 0; transform: translateY(7px); }
   to { opacity: 1; transform: translateY(0); }
@@ -593,6 +632,15 @@ kbd {
     min-height: 100dvh;
     grid-template-rows: auto auto auto;
     padding: 14px 12px 82px;
+  }
+
+  .audio-controls {
+    gap: 7px;
+  }
+
+  .headphone-label {
+    width: 100%;
+    text-align: right;
   }
 
   .experience {
@@ -676,11 +724,19 @@ kbd {
 
   .audio-controls {
     gap: 5px;
+    flex-wrap: nowrap;
   }
 
+  .headphone-label,
   .volume-control span,
   .topbar .eyebrow {
     display: none;
+  }
+
+  .text-button,
+  .test-audio-button {
+    padding-inline: 6px;
+    font-size: 0.64rem;
   }
 
   .volume-control input {
